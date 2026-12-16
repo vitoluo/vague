@@ -2,7 +2,7 @@
 
 import { Theme } from "../theme.slint";
 
-export enum ToastVariant { default, success, error }
+export enum ToastVariant { default, success, warning, error }
 
 export component Toast inherits Rectangle {
     in-out property <bool> shown: false;
@@ -19,6 +19,8 @@ export component Toast inherits Rectangle {
     visible: root.shown;
     background: root.variant == ToastVariant.success
         ? Theme.semantic-success :
+        root.variant == ToastVariant.warning
+        ? Theme.semantic-warning :
         root.variant == ToastVariant.error
         ? Theme.semantic-danger : Theme.surface-2;
     border-width: Theme.border-width;

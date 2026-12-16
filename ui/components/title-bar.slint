@@ -4,7 +4,7 @@
 // 主题选择由设置页统一管理。
 
 import { Theme } from "../theme.slint";
-import { Button, ButtonVariant, ButtonSize } from "button.slint";
+import { Button, ButtonVariant } from "button.slint";
 import { IconDisplay, IconSet } from "@lucide";
 
 export component TitleBar inherits Rectangle {
@@ -29,7 +29,7 @@ export component TitleBar inherits Rectangle {
                     alignment: start;
                     spacing: Theme.spacing-xs;
                     Text {
-                        text: "Clash UI";
+                        text: "vague";
                         color: Theme.ink;
                         font-size: Theme.typography-body-sm;
                         font-weight: Theme.typography-weight-semibold;
@@ -46,14 +46,10 @@ export component TitleBar inherits Rectangle {
                 passed-offset: false;
                 radius: 0;
                 clicked => { root.minimize(); }
-                HorizontalLayout {
-                    alignment: center;
-                    cross-axis-alignment: center;
-                    IconDisplay {
-                        icon: IconSet.Minus;
-                        size: Theme.typography-body;
-                        stroke: min-btn.interactive-hover ? Theme.ink-muted : Theme.ink-subtle;
-                    }
+                IconDisplay {
+                    icon: IconSet.Minus;
+                    size: Theme.typography-body;
+                    stroke: min-btn.interactive-hover ? Theme.ink-muted : Theme.ink-subtle;
                 }
             }
 
@@ -65,14 +61,10 @@ export component TitleBar inherits Rectangle {
                 passed-offset: false;
                 radius: 0;
                 clicked => { root.toggle-maximize(); }
-                HorizontalLayout {
-                    alignment: center;
-                    cross-axis-alignment: center;
-                    IconDisplay {
-                        icon: IconSet.Square;
-                        size: Theme.typography-body;
-                        stroke: max-btn.interactive-hover ? Theme.ink-muted : Theme.ink-subtle;
-                    }
+                IconDisplay {
+                    icon: IconSet.Square;
+                    size: Theme.typography-body;
+                    stroke: max-btn.interactive-hover ? Theme.ink-muted : Theme.ink-subtle;
                 }
             }
 
@@ -85,14 +77,10 @@ export component TitleBar inherits Rectangle {
                 bg-hover: Theme.semantic-danger;
                 radius: 0;
                 clicked => { root.close-window(); }
-                HorizontalLayout {
-                    alignment: center;
-                    cross-axis-alignment: center;
-                    IconDisplay {
-                        icon: IconSet.X;
-                        size: Theme.typography-body;
-                        stroke: close-btn.interactive-hover ? Theme.on-primary : Theme.ink-subtle;
-                    }
+                IconDisplay {
+                    icon: IconSet.X;
+                    size: Theme.typography-body;
+                    stroke: close-btn.interactive-hover ? Theme.on-primary : Theme.ink-subtle;
                 }
             }
         }

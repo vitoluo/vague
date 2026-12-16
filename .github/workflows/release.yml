@@ -40,10 +40,10 @@ jobs:
       run: |
         set -euo pipefail
         matrix='[
-          {"id":"windows-x86_64","name":"Windows x86_64 portable","runner":"windows-2025","platform":"windows","target":"x86_64-pc-windows-msvc","core_asset":"mihomo-windows-amd64-compatible","core_archive":"zip","artifact":"windows-x86_64-portable","package_suffix":"windows-x86_64-portable.zip"},
-          {"id":"linux-x86_64","name":"Linux x86_64 AppImage","runner":"ubuntu-24.04","platform":"linux","target":"x86_64-unknown-linux-gnu","core_asset":"mihomo-linux-amd64-compatible","core_archive":"gz","artifact":"linux-x86_64-appimage","package_suffix":"linux-x86_64.AppImage"},
-          {"id":"macos-x86_64","name":"macOS x86_64","runner":"macos-15-intel","platform":"macos","target":"x86_64-apple-darwin","core_asset":"mihomo-darwin-amd64-compatible","core_archive":"gz","artifact":"macos-x86_64","package_suffix":"macos-x86_64.app.zip"},
-          {"id":"macos-arm64","name":"macOS arm64","runner":"macos-14","platform":"macos","target":"aarch64-apple-darwin","core_asset":"mihomo-darwin-arm64","core_archive":"gz","artifact":"macos-arm64","package_suffix":"macos-arm64.app.zip"}
+          {"id":"windows-x86_64","name":"Windows x86_64 portable","runner":"windows-2025","platform":"windows","target":"x86_64-pc-windows-msvc","arch":"x86_64","core_asset":"mihomo-windows-amd64-compatible","core_archive":"zip","artifact":"windows-x86_64-portable","package_suffix":"windows-x86_64-portable.zip"},
+          {"id":"linux-x86_64","name":"Linux x86_64 AppImage","runner":"ubuntu-24.04","platform":"linux","target":"x86_64-unknown-linux-gnu","arch":"x86_64","core_asset":"mihomo-linux-amd64-compatible","core_archive":"gz","artifact":"linux-x86_64-appimage","package_suffix":"linux-x86_64.AppImage"},
+          {"id":"macos-x86_64","name":"macOS x86_64","runner":"macos-15-intel","platform":"macos","target":"x86_64-apple-darwin","arch":"x86_64","core_asset":"mihomo-darwin-amd64-compatible","core_archive":"gz","artifact":"macos-x86_64","package_suffix":"macos-x86_64.app.zip"},
+          {"id":"macos-arm64","name":"macOS arm64","runner":"macos-15","platform":"macos","target":"aarch64-apple-darwin","arch":"arm64","core_asset":"mihomo-darwin-arm64","core_archive":"gz","artifact":"macos-arm64","package_suffix":"macos-arm64.app.zip"}
         ]'
 
         if [[ "$SELECTED_TARGET" == "all" ]]; then
@@ -72,7 +72,7 @@ jobs:
 
     steps:
     - name: 检出代码
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: 配置 APT 镜像
       if: matrix.platform == 'linux'
@@ -106,8 +106,12 @@ jobs:
       with:
         workspaces: "."
 
+    - name: 设置 macOS 最低部署版本
+      if: matrix.platform == 'macos'
+      run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
     - name: 编译发布版本
-      run: cargo build --locked --release --target "${{ matrix.target }}"
+      run: cargo build --workspace --locked --release --bins --target "${{ matrix.target }}"
 
     - name: 组装 Windows portable 包
       if: matrix.platform == 'windows'
@@ -115,14 +119,18 @@ jobs:
       run: |
         $ErrorActionPreference = "Stop"
         $version = $env:GITHUB_REF_NAME -replace '[^A-Za-z0-9._-]', '-'
-        $stage = Join-Path $env:RUNNER_TEMP "clash-ui-$version-windows"
+        $stage = Join-Path $env:RUNNER_TEMP "vague-$version-windows"
         $coreExtract = Join-Path $env:RUNNER_TEMP "mihomo-windows"
+        $wintunArchive = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
+        $wintunExtract = Join-Path $env:RUNNER_TEMP "wintun-0.14.1"
+        $packageExtract = Join-Path $env:RUNNER_TEMP "vague-$version-windows-verify"
         $resources = Join-Path $stage "resources\clash"
-        $package = Join-Path $env:RUNNER_TEMP "clash-ui-$version-${{ matrix.package_suffix }}"
-        $headers = @{
+        $package = Join-Path $env:RUNNER_TEMP "vague-$version-${{ matrix.package_suffix }}"
+        $apiHeaders = @{
           Accept = "application/vnd.github+json"
-          "User-Agent" = "clash-ui-release-workflow"
+          "User-Agent" = "vague-release-workflow"
           "X-GitHub-Api-Version" = "2022-11-28"
+          Authorization = "Bearer $env:RELEASE_API_TOKEN"
         }
 
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
@@ -130,40 +138,172 @@ jobs:
         Remove-Item -LiteralPath $package -Force -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force -Path $resources | Out-Null
         New-Item -ItemType Directory -Force -Path $coreExtract | Out-Null
-        $rcedit = Join-Path $env:RUNNER_TEMP "rcedit-x64.exe"
-        Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile $rcedit
-        $releaseExecutable = "target\${{ matrix.target }}\release\clash-ui.exe"
-        & $rcedit $releaseExecutable `
-          --set-icon "icons\app.ico" `
-          --set-version-string ProductName "clash-ui" `
-          --set-version-string FileDescription "Clash 图形客户端"
-        if ($LASTEXITCODE -ne 0) {
-          throw "Windows 应用图标嵌入失败"
-        }
-        Copy-Item $releaseExecutable (Join-Path $stage "clash-ui.exe")
-        Copy-Item "target\${{ matrix.target }}\release\clash-ui-uwp-helper.exe" (Join-Path $stage "clash-ui-uwp-helper.exe")
 
-        $mihomo = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
+        $rcedit = Join-Path $env:RUNNER_TEMP "rcedit-x64.exe"
+        Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 2 `
+          -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" `
+          -OutFile $rcedit
+        $releaseExecutable = "target\${{ matrix.target }}\release\vague.exe"
+        $helperExecutable = "target\${{ matrix.target }}\release\vague-helper.exe"
+        $stagedExecutable = Join-Path $stage "vague.exe"
+        $stagedHelper = Join-Path $stage "vague-helper.exe"
+        Copy-Item $releaseExecutable $stagedExecutable
+        Copy-Item $helperExecutable $stagedHelper
+
+        $cleanVersion = ($version -replace '^v', '')
+        $numericVersion = ([regex]::Match($cleanVersion, '^\d+(?:\.\d+){0,3}')).Value
+        if ([string]::IsNullOrWhiteSpace($numericVersion)) {
+          $numericVersion = "0.0.0.0"
+        }
+        & $rcedit $stagedExecutable `
+          --set-icon "icons\app.ico" `
+          --set-file-version "$numericVersion" `
+          --set-product-version "$numericVersion" `
+          --set-version-string "ProductVersion" "$cleanVersion" `
+          --set-version-string "ProductName" "vague" `
+          --set-version-string "FileDescription" "vague 图形客户端" `
+          --set-version-string "CompanyName" "vito" `
+          --set-version-string "InternalName" "vague.exe" `
+          --set-version-string "OriginalFilename" "vague.exe" `
+          --set-version-string "LegalCopyright" "Copyright (c) vito"
+        if ($LASTEXITCODE -ne 0) {
+          throw "Windows 应用版本信息或图标嵌入失败"
+        }
+        & $rcedit $stagedHelper `
+          --set-file-version "$numericVersion" `
+          --set-product-version "$numericVersion" `
+          --set-version-string "ProductVersion" "$cleanVersion" `
+          --set-version-string "ProductName" "vague" `
+          --set-version-string "FileDescription" "vague 提权助手" `
+          --set-version-string "CompanyName" "vito" `
+          --set-version-string "InternalName" "vague-helper.exe" `
+          --set-version-string "OriginalFilename" "vague-helper.exe" `
+          --set-version-string "LegalCopyright" "Copyright (c) vito"
+        if ($LASTEXITCODE -ne 0) {
+          throw "Windows 助手版本信息嵌入失败"
+        }
+
+        Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 2 `
+          -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" `
+          -OutFile $wintunArchive
+        $expectedWintunHash = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+        $actualWintunHash = (Get-FileHash -LiteralPath $wintunArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualWintunHash -ne $expectedWintunHash) {
+          throw "Wintun 0.14.1 ZIP SHA-256 校验失败：$actualWintunHash"
+        }
+        Expand-Archive -LiteralPath $wintunArchive -DestinationPath $wintunExtract -Force
+        $wintunDll = Join-Path $wintunExtract "wintun\bin\amd64\wintun.dll"
+        $wintunLicense = Join-Path $wintunExtract "wintun\LICENSE.txt"
+        if (-not (Test-Path -LiteralPath $wintunDll -PathType Leaf)) {
+          throw "Wintun 0.14.1 ZIP 缺少 amd64 DLL"
+        }
+        if (-not (Test-Path -LiteralPath $wintunLicense -PathType Leaf)) {
+          throw "Wintun 0.14.1 ZIP 缺少许可说明"
+        }
+
+        function Get-PeMachine([string]$Path) {
+          $image = [System.IO.File]::ReadAllBytes($Path)
+          if ($image.Length -lt 64) {
+            throw "PE 文件头无效：$Path"
+          }
+          if ([System.Text.Encoding]::ASCII.GetString($image, 0, 2) -ne "MZ") {
+            throw "PE 文件头无效：$Path"
+          }
+          $peOffset = [BitConverter]::ToUInt32($image, 0x3c)
+          if ($peOffset -gt ($image.Length - 6)) {
+            throw "PE 文件头无效：$Path"
+          }
+          if ([System.Text.Encoding]::ASCII.GetString($image, [int]$peOffset, 4) -ne "PE`0`0") {
+            throw "PE 文件头无效：$Path"
+          }
+          return [BitConverter]::ToUInt16($image, [int]$peOffset + 4)
+        }
+
+        foreach ($binary in @($stagedExecutable, $stagedHelper)) {
+          if ((Get-PeMachine $binary) -ne 0x8664) {
+            throw "Windows 应用或 helper 架构错误：需要 AMD64（$binary）"
+          }
+        }
+
+        $wintunMachine = Get-PeMachine $wintunDll
+        if ($wintunMachine -ne 0x8664) {
+          throw "Wintun DLL 架构错误：需要 AMD64（PE machine 0x8664），检测到 0x$('{0:X4}' -f $wintunMachine)"
+        }
+        $wintunSignature = Get-AuthenticodeSignature -FilePath $wintunDll
+        if ($wintunSignature.Status -ne "Valid") {
+          throw "Wintun AMD64 DLL Authenticode 签名无效：$($wintunSignature.Status)"
+        }
+        Write-Host "Wintun AMD64 DLL Authenticode 签名通过：$($wintunSignature.SignerCertificate.Subject)"
+        Copy-Item $wintunDll (Join-Path $stage "wintun.dll")
+        Copy-Item $wintunLicense (Join-Path $stage "LICENSE-Wintun.txt")
+
+        $mihomo = Invoke-RestMethod -MaximumRetryCount 3 -RetryIntervalSec 2 `
+          -Headers $apiHeaders `
+          -Uri "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
         $mihomoAsset = "${{ matrix.core_asset }}-$($mihomo.tag_name).${{ matrix.core_archive }}"
         $mihomoArchive = Join-Path $env:RUNNER_TEMP $mihomoAsset
-        Invoke-WebRequest -Headers $headers -Uri "https://github.com/MetaCubeX/mihomo/releases/download/$($mihomo.tag_name)/$mihomoAsset" -OutFile $mihomoArchive
+        Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 2 `
+          -Uri "https://github.com/MetaCubeX/mihomo/releases/download/$($mihomo.tag_name)/$mihomoAsset" `
+          -OutFile $mihomoArchive
         Expand-Archive -LiteralPath $mihomoArchive -DestinationPath $coreExtract -Force
         $mihomoBinary = Get-ChildItem -LiteralPath $coreExtract -Recurse -File -Filter "mihomo*.exe" | Select-Object -First 1
         if ($null -eq $mihomoBinary) {
           throw "mihomo 压缩包内未找到 mihomo*.exe"
+        }
+        if ((Get-PeMachine $mihomoBinary.FullName) -ne 0x8664) {
+          throw "mihomo 核心架构错误：Windows x86_64 包需要 AMD64"
         }
         Copy-Item $mihomoBinary.FullName (Join-Path $resources "clash.exe")
 
         foreach ($file in @("geoip.dat", "geosite.dat", "country.mmdb", "GeoLite2-ASN.mmdb")) {
           $destinationName = if ($file -eq "GeoLite2-ASN.mmdb") { "asn.mmdb" } else { $file }
           $destination = Join-Path $resources $destinationName
-          Invoke-WebRequest -Headers $headers -Uri "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$file" -OutFile $destination
+          Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 2 `
+            -Uri "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$file" `
+            -OutFile $destination
           if ((Get-Item -LiteralPath $destination).Length -eq 0) {
             throw "$file 下载结果为空"
           }
         }
 
         Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $package -CompressionLevel Optimal
+        Expand-Archive -LiteralPath $package -DestinationPath $packageExtract -Force
+        $packagedHelper = Join-Path $packageExtract "vague-helper.exe"
+        $packagedWintun = Join-Path (Split-Path -Parent $packagedHelper) "wintun.dll"
+        $packagedLicense = Join-Path $packageExtract "LICENSE-Wintun.txt"
+        if (-not (Test-Path -LiteralPath $packagedHelper -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $packagedWintun -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $packagedLicense -PathType Leaf)) {
+          throw "Windows portable 解包结果缺少 helper、Wintun DLL 或许可说明"
+        }
+        $packagedWintun = [System.IO.Path]::GetFullPath($packagedWintun)
+        if ((Get-PeMachine $packagedWintun) -ne 0x8664) {
+          throw "Windows portable 解包后的 Wintun DLL 不是 AMD64 文件"
+        }
+        $packagedWintunSignature = Get-AuthenticodeSignature -FilePath $packagedWintun
+        if ($packagedWintunSignature.Status -ne "Valid") {
+          throw "Windows portable 解包后的 Wintun DLL Authenticode 签名无效：$($packagedWintunSignature.Status)"
+        }
+
+        Add-Type -TypeDefinition @"
+        using System;
+        using System.Runtime.InteropServices;
+        public static class WintunLoadProbe {
+          [DllImport("kernel32.dll", EntryPoint = "LoadLibraryExW", CharSet = CharSet.Unicode, SetLastError = true)]
+          public static extern IntPtr LoadLibrary(string path, IntPtr file, uint flags);
+          [DllImport("kernel32.dll", SetLastError = true)]
+          [return: MarshalAs(UnmanagedType.Bool)]
+          public static extern bool FreeLibrary(IntPtr module);
+        }
+        "@
+        $loadedWintun = [WintunLoadProbe]::LoadLibrary($packagedWintun, [IntPtr]::Zero, 0x1100)
+        if ($loadedWintun -eq [IntPtr]::Zero) {
+          $loadError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          throw "无法从 Windows portable 解包目录按绝对路径加载 Wintun DLL：Win32 错误 $loadError"
+        }
+        if (-not [WintunLoadProbe]::FreeLibrary($loadedWintun)) {
+          throw "释放已加载的 Wintun DLL 失败"
+        }
 
     - name: 组装 Linux AppImage
       if: matrix.platform == 'linux'
@@ -171,8 +311,8 @@ jobs:
       run: |
         set -euo pipefail
         version="$(printf '%s' "$GITHUB_REF_NAME" | tr -c '[:alnum:]._-' '-')"
-        stage="$RUNNER_TEMP/clash-ui.AppDir"
-        package="$RUNNER_TEMP/clash-ui-${version}-${{ matrix.package_suffix }}"
+        stage="$RUNNER_TEMP/vague.AppDir"
+        package="$RUNNER_TEMP/vague-${version}-${{ matrix.package_suffix }}"
         api_headers=(
           -H "Accept: application/vnd.github+json"
           -H "X-GitHub-Api-Version: 2022-11-28"
@@ -182,9 +322,24 @@ jobs:
         rm -rf "$stage"
         mkdir -p "$stage/usr/bin/resources/clash" \
           "$stage/usr/share/applications" \
-          "$stage/usr/share/icons/hicolor/512x512/apps"
-        cp "target/${{ matrix.target }}/release/clash-ui" "$stage/usr/bin/clash-ui"
-        chmod +x "$stage/usr/bin/clash-ui"
+          "$stage/usr/share/icons/hicolor/512x512/apps" \
+          "$stage/usr/share/vague"
+        cp "target/${{ matrix.target }}/release/vague" "$stage/usr/bin/vague"
+        cp "target/${{ matrix.target }}/release/vague-helper" "$stage/usr/bin/vague-helper"
+        chmod +x "$stage/usr/bin/vague" "$stage/usr/bin/vague-helper"
+
+        assert_linux_x86_64() {
+          local binary="$1"
+          local header
+          header="$(LC_ALL=C readelf -h "$binary")"
+          if ! grep -Eq 'Class:[[:space:]]+ELF64' <<< "$header" ||
+            ! grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64' <<< "$header"; then
+            echo "::error::ELF 架构不匹配，要求 Linux x86_64：$binary" >&2
+            return 1
+          fi
+        }
+        assert_linux_x86_64 "$stage/usr/bin/vague"
+        assert_linux_x86_64 "$stage/usr/bin/vague-helper"
 
         mihomo_tag="$(curl -fsSL --retry 3 "${api_headers[@]}" https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | jq -r '.tag_name')"
         mihomo_asset="${{ matrix.core_asset }}-${mihomo_tag}.${{ matrix.core_archive }}"
@@ -192,6 +347,7 @@ jobs:
           "https://github.com/MetaCubeX/mihomo/releases/download/${mihomo_tag}/${mihomo_asset}"
         gzip -dc "$RUNNER_TEMP/$mihomo_asset" > "$stage/usr/bin/resources/clash/clash"
         chmod +x "$stage/usr/bin/resources/clash/clash"
+        assert_linux_x86_64 "$stage/usr/bin/resources/clash/clash"
 
         for file in geoip.dat geosite.dat country.mmdb; do
           curl -fsSL --retry 3 -o "$stage/usr/bin/resources/clash/$file" \
@@ -200,15 +356,20 @@ jobs:
         curl -fsSL --retry 3 -o "$stage/usr/bin/resources/clash/asn.mmdb" \
           "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb"
 
-        cp icons/app.png "$stage/usr/share/icons/hicolor/512x512/apps/clash-ui.png"
-        cat > "$stage/usr/share/applications/clash-ui.desktop" <<'EOF'
+        cp icons/app.png "$stage/usr/share/icons/hicolor/512x512/apps/vague.png"
+        cat > "$stage/usr/share/applications/vague.desktop" <<EOF
         [Desktop Entry]
         Type=Application
-        Name=Clash UI
-        Exec=clash-ui
-        Icon=clash-ui
+        Version=1.0
+        Name=vague
+        GenericName=Proxy Client
+        Comment=vague 图形客户端
+        Exec=vague
+        Icon=vague
         Categories=Network;
         Terminal=false
+        StartupNotify=true
+        X-AppImage-Version=${version#v}
         EOF
 
         linuxdeploy="$RUNNER_TEMP/linuxdeploy-x86_64.AppImage"
@@ -217,42 +378,110 @@ jobs:
         chmod +x "$linuxdeploy"
         "$linuxdeploy" --appimage-extract-and-run \
           --appdir "$stage" \
-          --executable "$stage/usr/bin/clash-ui"
+          --executable "$stage/usr/bin/vague" \
+          --executable "$stage/usr/bin/vague-helper"
+
+        # 生成运行时载荷指纹，供 AppRun 在内容未变时跳过重复同步。
+        (
+          cd "$stage"
+          find usr/bin usr/lib \( -type f -o -type l \) 2>/dev/null | LC_ALL=C sort | while IFS= read -r item; do
+            if [ -L "$item" ]; then
+              printf 'L %s -> %s\n' "$item" "$(readlink "$item")"
+            else
+              sha256sum "$item"
+            fi
+          done
+        ) | sha256sum | awk '{print $1}' > "$stage/usr/share/vague/bundle.sha256"
 
         # AppImage 根目录必须包含桌面文件、应用图标和 .DirIcon。
-        ln -sfn "usr/share/applications/clash-ui.desktop" "$stage/clash-ui.desktop"
-        ln -sfn "usr/share/icons/hicolor/512x512/apps/clash-ui.png" "$stage/clash-ui.png"
-        ln -sfn "clash-ui.png" "$stage/.DirIcon"
-        test -s "$stage/clash-ui.desktop"
-        test -s "$stage/clash-ui.png"
+        ln -sfn "usr/share/applications/vague.desktop" "$stage/vague.desktop"
+        ln -sfn "usr/share/icons/hicolor/512x512/apps/vague.png" "$stage/vague.png"
+        ln -sfn "vague.png" "$stage/.DirIcon"
+        test -s "$stage/vague.desktop"
+        test -s "$stage/vague.png"
         test -s "$stage/.DirIcon"
 
         rm -f "$stage/AppRun"
         cat > "$stage/AppRun" <<'EOF'
         #!/bin/sh
         set -eu
+        # nftables crate 通过 PATH 调用宿主 nft；pkexec 会清理调用方环境，使用系统管理路径。
+        system_path="/usr/sbin:/usr/bin:/sbin:/bin"
+        export PATH="$system_path${PATH:+:$PATH}"
         here="${APPDIR:-}"
-        if [ -z "$here" ] || [ ! -f "$here/usr/bin/clash-ui" ]; then
+        if [ -z "$here" ] || [ ! -f "$here/usr/bin/vague" ]; then
           here="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
         fi
         data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
-        runtime_root="$data_home/clash-ui/app"
+        runtime_root="$data_home/vague/app"
+        runtime_bin="$runtime_root/bin"
         runtime_lib="$runtime_root/lib"
-        mkdir -p "$runtime_root"
-        cp "$here/usr/bin/clash-ui" "$runtime_root/clash-ui"
-        rm -rf "$runtime_root/resources"
-        rm -rf "$runtime_lib"
-        cp -R "$here/usr/bin/resources" "$runtime_root/resources"
-        cp -R "$here/usr/lib" "$runtime_lib"
-        chmod +x "$runtime_root/clash-ui" "$runtime_root/resources/clash/clash"
-        export LD_LIBRARY_PATH="$runtime_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        exec "$runtime_root/clash-ui" "$@"
+        stamp_src="$here/usr/share/vague/bundle.sha256"
+        stamp_dst="$runtime_root/.bundle.sha256"
+
+        need_sync=1
+        if [ -f "$stamp_src" ] && [ -f "$stamp_dst" ] &&
+           [ -x "$runtime_bin/vague" ] && [ -x "$runtime_bin/vague-helper" ] &&
+           [ -x "$runtime_bin/resources/clash/clash" ] &&
+           cmp -s "$stamp_src" "$stamp_dst"; then
+          need_sync=0
+        fi
+
+        if [ "$need_sync" -eq 1 ]; then
+          mkdir -p "$runtime_bin"
+          sync_tmp="$runtime_root/.sync.$$"
+          rm -rf "$sync_tmp"
+          mkdir -p "$sync_tmp"
+          trap 'rm -rf "$sync_tmp"' EXIT INT TERM
+
+          # 通过临时文件原子替换可执行文件，避免已有实例运行时触发 ETXTBSY。
+          cp "$here/usr/bin/vague" "$sync_tmp/vague"
+          cp "$here/usr/bin/vague-helper" "$sync_tmp/vague-helper"
+          chmod 755 "$sync_tmp/vague" "$sync_tmp/vague-helper"
+          mv -f "$sync_tmp/vague" "$runtime_bin/vague"
+          mv -f "$sync_tmp/vague-helper" "$runtime_bin/vague-helper"
+
+          cp -R "$here/usr/bin/resources" "$sync_tmp/resources"
+          find "$sync_tmp/resources" ! -type l -exec chmod u+w {} +
+          chmod 755 "$sync_tmp/resources/clash/clash"
+          rm -rf "$runtime_bin/resources.old"
+          if [ -e "$runtime_bin/resources" ]; then
+            mv "$runtime_bin/resources" "$runtime_bin/resources.old"
+          fi
+          mv "$sync_tmp/resources" "$runtime_bin/resources"
+          rm -rf "$runtime_bin/resources.old"
+
+          # linuxdeploy 已写入 RPATH=$ORIGIN/../lib，无需设置 LD_LIBRARY_PATH 以免污染宿主子进程。
+          if [ -d "$here/usr/lib" ]; then
+            cp -a "$here/usr/lib" "$sync_tmp/lib"
+            find "$sync_tmp/lib" ! -type l -exec chmod u+w {} +
+            rm -rf "$runtime_root/lib.old"
+            if [ -e "$runtime_lib" ]; then
+              mv "$runtime_lib" "$runtime_root/lib.old"
+            fi
+            mv "$sync_tmp/lib" "$runtime_lib"
+            rm -rf "$runtime_root/lib.old"
+          else
+            rm -rf "$runtime_lib"
+          fi
+
+          if [ -f "$stamp_src" ]; then
+            cp "$stamp_src" "$sync_tmp/.bundle.sha256"
+            chmod 644 "$sync_tmp/.bundle.sha256"
+            mv -f "$sync_tmp/.bundle.sha256" "$stamp_dst"
+          fi
+
+          rm -rf "$sync_tmp"
+          trap - EXIT INT TERM
+        fi
+
+        exec "$runtime_bin/vague" "$@"
         EOF
         chmod +x "$stage/AppRun"
 
         appimagetool="$RUNNER_TEMP/appimagetool-x86_64.AppImage"
         curl -fsSL --retry 3 -o "$appimagetool" \
-          https://github.com/AppImage/appimagetool/releases/latest/download/appimagetool-x86_64.AppImage
+          https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
         chmod +x "$appimagetool"
         ARCH=x86_64 "$appimagetool" --appimage-extract-and-run "$stage" "$package"
         test -s "$package"
@@ -263,8 +492,13 @@ jobs:
       run: |
         set -euo pipefail
         version="$(printf '%s' "$GITHUB_REF_NAME" | tr -c '[:alnum:]._-' '-')"
-        app="$RUNNER_TEMP/Clash UI.app"
-        package="$RUNNER_TEMP/clash-ui-${version}-${{ matrix.package_suffix }}"
+        clean_version="${version#v}"
+        bundle_version="$(printf '%s' "$clean_version" | sed -nE 's/^([0-9]+(\.[0-9]+){0,2}).*/\1/p')"
+        if [[ -z "$bundle_version" ]]; then
+          bundle_version="0.0.0"
+        fi
+        app="$RUNNER_TEMP/vague.app"
+        package="$RUNNER_TEMP/vague-${version}-${{ matrix.package_suffix }}"
         api_headers=(
           -H "Accept: application/vnd.github+json"
           -H "X-GitHub-Api-Version: 2022-11-28"
@@ -272,18 +506,70 @@ jobs:
         )
 
         rm -rf "$app" "$package"
-        iconset="$RUNNER_TEMP/clash-ui.iconset"
+        iconset="$RUNNER_TEMP/vague.iconset"
         rm -rf "$iconset"
         mkdir -p "$app/Contents/MacOS/resources/clash" "$app/Contents/Resources" "$iconset"
-        cp "target/${{ matrix.target }}/release/clash-ui" "$app/Contents/MacOS/clash-ui"
-        chmod +x "$app/Contents/MacOS/clash-ui"
+        cp "target/${{ matrix.target }}/release/vague" "$app/Contents/MacOS/vague"
+        cp "target/${{ matrix.target }}/release/vague-helper" "$app/Contents/MacOS/vague-helper"
+        chmod +x "$app/Contents/MacOS/vague" "$app/Contents/MacOS/vague-helper"
+
+        assert_macos_arch() {
+          local binary="$1"
+          local actual
+          actual="$(lipo -archs "$binary")"
+          if [[ "$actual" != "${{ matrix.arch }}" ]]; then
+            echo "::error::Mach-O 架构不匹配，要求 ${{ matrix.arch }}，检测到 $actual：$binary" >&2
+            return 1
+          fi
+        }
+
+        assert_macos_compat() {
+          local binary="$1"
+          local max_minos="$2"
+          local deps minos
+
+          deps="$(otool -L "$binary")"
+          if grep -Eq '/(opt/homebrew|usr/local)/' <<< "$deps"; then
+            echo "::error::检测到非系统动态库依赖：$binary" >&2
+            printf '%s\n' "$deps" >&2
+            return 1
+          fi
+
+          minos="$(otool -l "$binary" | awk '
+            /LC_BUILD_VERSION/{f=1; next}
+            /LC_VERSION_MIN_MACOSX/{f=2; next}
+            f==1 && $1=="minos"{print $2; exit}
+            f==2 && $1=="version"{print $2; exit}
+          ')"
+          if [[ -n "$minos" ]] && awk -v actual="$minos" -v limit="$max_minos" '
+            BEGIN {
+              na = split(actual, a, ".");
+              nl = split(limit, l, ".");
+              n = (na > nl ? na : nl);
+              for (i = 1; i <= n; i++) {
+                av = (i <= na ? a[i] + 0 : 0);
+                lv = (i <= nl ? l[i] + 0 : 0);
+                if (av > lv) exit 0;
+                if (av < lv) exit 1;
+              }
+              exit 1;
+            }'; then
+            echo "::error::最低系统版本过高（要求不高于 $max_minos，实际 $minos）：$binary" >&2
+            return 1
+          fi
+        }
+
+        assert_macos_arch "$app/Contents/MacOS/vague"
+        assert_macos_arch "$app/Contents/MacOS/vague-helper"
+        assert_macos_compat "$app/Contents/MacOS/vague" "12.0"
+        assert_macos_compat "$app/Contents/MacOS/vague-helper" "12.0"
 
         for size in 16 32 128 256 512; do
           sips -z "$size" "$size" icons/app.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
           double_size=$((size * 2))
           sips -z "$double_size" "$double_size" icons/app.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
         done
-        iconutil -c icns "$iconset" -o "$app/Contents/Resources/clash-ui.icns"
+        iconutil -c icns "$iconset" -o "$app/Contents/Resources/vague.icns"
 
         mihomo_tag="$(curl -fsSL --retry 3 "${api_headers[@]}" https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | jq -r '.tag_name')"
         mihomo_asset="${{ matrix.core_asset }}-${mihomo_tag}.${{ matrix.core_archive }}"
@@ -291,6 +577,8 @@ jobs:
           "https://github.com/MetaCubeX/mihomo/releases/download/${mihomo_tag}/${mihomo_asset}"
         gzip -dc "$RUNNER_TEMP/$mihomo_asset" > "$app/Contents/MacOS/resources/clash/clash"
         chmod +x "$app/Contents/MacOS/resources/clash/clash"
+        assert_macos_arch "$app/Contents/MacOS/resources/clash/clash"
+        assert_macos_compat "$app/Contents/MacOS/resources/clash/clash" "12.0"
 
         for file in geoip.dat geosite.dat country.mmdb; do
           curl -fsSL --retry 3 -o "$app/Contents/MacOS/resources/clash/$file" \
@@ -304,38 +592,51 @@ jobs:
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
         <plist version="1.0">
         <dict>
+          <key>CFBundleDevelopmentRegion</key>
+          <string>en</string>
           <key>CFBundleDisplayName</key>
-          <string>Clash UI</string>
+          <string>vague</string>
           <key>CFBundleExecutable</key>
-          <string>clash-ui</string>
+          <string>vague</string>
+          <key>CFBundleGetInfoString</key>
+          <string>vague ${clean_version}, Copyright (c) vito</string>
           <key>CFBundleIdentifier</key>
-          <string>com.vito.clash-ui</string>
+          <string>com.vito.vague</string>
           <key>CFBundleIconFile</key>
-          <string>clash-ui</string>
+          <string>vague</string>
+          <key>CFBundleInfoDictionaryVersion</key>
+          <string>6.0</string>
           <key>CFBundleName</key>
-          <string>Clash UI</string>
+          <string>vague</string>
           <key>CFBundlePackageType</key>
           <string>APPL</string>
           <key>CFBundleShortVersionString</key>
-          <string>${version#v}</string>
+          <string>${clean_version}</string>
           <key>CFBundleVersion</key>
-          <string>${version#v}</string>
+          <string>${bundle_version}</string>
+          <key>LSApplicationCategoryType</key>
+          <string>public.app-category.utilities</string>
           <key>LSMinimumSystemVersion</key>
-          <string>10.15</string>
+          <string>12.0</string>
           <key>NSHighResolutionCapable</key>
+          <true/>
+          <key>NSHumanReadableCopyright</key>
+          <string>Copyright (c) vito</string>
+          <key>NSSupportsAutomaticGraphicsSwitching</key>
           <true/>
         </dict>
         </plist>
         EOF
 
+        plutil -lint "$app/Contents/Info.plist"
         ditto -c -k --sequesterRsrc --keepParent "$app" "$package"
         test -s "$package"
 
     - name: 上传构建产物
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: release-${{ matrix.artifact }}
-        path: ${{ runner.temp }}/clash-ui-${{ github.ref_name }}-${{ matrix.package_suffix }}
+        path: ${{ runner.temp }}/vague-*-${{ matrix.package_suffix }}
         if-no-files-found: error
         retention-days: 7
 
@@ -348,7 +649,7 @@ jobs:
       contents: write
     steps:
     - name: 下载全部构建产物
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         pattern: release-*
         path: release-assets
@@ -364,6 +665,6 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
         else
           gh release create "$GITHUB_REF_NAME" release-assets/* \
-            --title "Clash UI $GITHUB_REF_NAME" \
+            --title "vague $GITHUB_REF_NAME" \
             --generate-notes
         fi

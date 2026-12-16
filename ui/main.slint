@@ -1,5 +1,5 @@
 // 应用主窗口：自定义标题栏 + 左导航 + 右内容区 + 八向边缘缩放手柄。
-// 窗口尺寸由 Rust 按屏幕 1/4 逻辑像素设置（见 src/main.rs），此处不固定。
+// 窗口尺寸由 Rust 按屏幕 1/4 逻辑像素设置（见 crates/vague/src/app/app_context.rs），此处不固定。
 
 import { Theme } from "theme.slint";
 import { SpeedStats } from "speed-stats.slint";
@@ -9,19 +9,18 @@ import { Separator } from "components/separator.slint";
 import { Sidebar, SidebarItem } from "components/sidebar.slint";
 import { IconSet } from "@lucide";
 import { ResizeHandles } from "components/resize-handles.slint";
-import { Dialog } from "components/dialog.slint";
-import { Button, ButtonVariant } from "components/button.slint";
+import { Toaster, ToastVariant } from "components/toast.slint";
 import { HomePage } from "pages/home.slint";
 import { ProxyPage } from "pages/proxy.slint";
 import { RulesPage } from "pages/rules.slint";
 import { ConfigPage } from "pages/config.slint";
-import { OverridePage } from "pages/override.slint";
 import { ConnectionsPage } from "pages/connections.slint";
 import { LogsPage } from "pages/logs.slint";
 import { SettingsPage } from "pages/settings.slint";
 export { SpeedModel }from "speed-stats.slint";
 export { Theme }from "theme.slint";
 export { AppState }from "app.slint";
+export { ToastVariant }from "components/toast.slint";
 export { ClashTray }from "tray.slint";
 export { HomeModel }from "pages/home.slint";
 export { ProxyModel }from "pages/proxy.slint";
@@ -31,14 +30,13 @@ export { ConnectionRow, ConnectionDetailRow }from "pages/connections.slint";
 export { LogsModel, LogRow }from "pages/logs.slint";
 export { TableRow }from "components/table.slint";
 export { ConfigModel, ConfigRow }from "pages/config.slint";
-export { OverrideModel, OverrideRow }from "pages/override.slint";
 export { SettingsModel, UwpRow }from "pages/settings.slint";
 
 export component MainWindow inherits Window {
     property <length> navigation-width: 200px;
     property <length> speed-stats-height: 120px;
 
-    title: "Clash UI";
+    title: "vague";
     min-width: 900px;
     min-height: 600px;
     no-frame: true;
@@ -60,10 +58,9 @@ export component MainWindow inherits Window {
         { label: "代理", page: 1, icon: IconSet.Globe },
         { label: "规则", page: 2, icon: IconSet.List },
         { label: "配置", page: 3, icon: IconSet.FileText },
-        { label: "覆写", page: 4, icon: IconSet.FileCog },
-        { label: "连接", page: 5, icon: IconSet.Activity },
-        { label: "日志", page: 6, icon: IconSet.ScrollText },
-        { label: "设置", page: 7, icon: IconSet.Settings },
+        { label: "连接", page: 4, icon: IconSet.Activity },
+        { label: "日志", page: 5, icon: IconSet.ScrollText },
+        { label: "设置", page: 6, icon: IconSet.Settings },
     ];
 
     Rectangle {
@@ -111,10 +108,17 @@ export component MainWindow inherits Window {
                     if AppState.current-page == 1: ProxyPage { }
                     if AppState.current-page == 2: RulesPage { }
                     if AppState.current-page == 3: ConfigPage { }
-                    if AppState.current-page == 4: OverridePage { }
-                    if AppState.current-page == 5: ConnectionsPage { }
-                    if AppState.current-page == 6: LogsPage { }
-                    if AppState.current-page == 7: SettingsPage { }
+                    if AppState.current-page == 4: ConnectionsPage { }
+                    if AppState.current-page == 5: LogsPage { }
+                    if AppState.current-page == 6: SettingsPage { }
+
+                    Toaster {
+                        width: parent.width;
+                        height: parent.height;
+                        shown <=> AppState.toast-visible;
+                        text: AppState.toast-message;
+                        variant: AppState.toast-variant;
+                    }
                 }
             }
         }
@@ -122,30 +126,6 @@ export component MainWindow inherits Window {
         // 八向边缘缩放手柄（覆盖于内容之上）
         ResizeHandles {
             start-resize(dir) => { root.start-resize(dir); }
-        }
-
-        Dialog {
-            width: root.width;
-            height: root.height;
-            open: AppState.tun-confirm-open;
-            title: "需要管理员权限";
-            description: "开启 TUN 代理需要管理员权限，确认后将重启软件。";
-            dismissed => { AppState.cancel-tun-enable(); }
-
-            HorizontalLayout {
-                alignment: end;
-                spacing: Theme.spacing-xs;
-                Button {
-                    text: "取消";
-                    variant: ButtonVariant.ghost;
-                    clicked => { AppState.cancel-tun-enable(); }
-                }
-
-                Button {
-                    text: "确认并重启";
-                    clicked => { AppState.confirm-tun-enable(); }
-                }
-            }
         }
     }
 }

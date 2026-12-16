@@ -1,15 +1,32 @@
 import { Theme } from "../theme.slint";
-import { AppState } from "../app.slint";
 import { Button, ButtonSize, ButtonVariant } from "../components/button.slint";
 import { Dialog } from "../components/dialog.slint";
 import { FormRow } from "../components/form-row.slint";
 import { Input } from "../components/input.slint";
-import { Select } from "../components/select.slint";
+import { Select, SelectItem } from "../components/select.slint";
 import { Switch } from "../components/switch.slint";
 import { Tabs, TabsVariant } from "../components/tabs.slint";
-import { ToastVariant, Toaster } from "../components/toast.slint";
 import { IconDisplay, IconSet } from "@lucide";
 import { ListView } from "../components/list-view.slint";
+
+component EditIconButton inherits Rectangle {
+    in property <bool> disabled: false;
+    callback clicked();
+
+    width: btn.width;
+    height: btn.height;
+
+    btn := Button {
+        variant: ButtonVariant.outline;
+        disabled: root.disabled;
+        clicked => { root.clicked(); }
+        IconDisplay {
+            icon: IconSet.SquarePen;
+            size: Theme.typography-body;
+            stroke: Theme.ink-subtle;
+        }
+    }
+}
 
 export struct UwpRow {
     name: string,
@@ -74,65 +91,71 @@ export global SettingsModel {
     in-out property <bool> ipv6: true;
     in-out property <bool> allow-lan: false;
     in-out property <string> bind-address: "127.0.0.1";
-    in-out property <string> ports-summary: "未配置";
+    in-out property <string> proxy-port: "7890";
+    in-out property <bool> block-quic-proxy: true;
 
-    in-out property <int> tun-stack-index: 1;
-    in-out property <string> tun-device: "clash";
+    in-out property <string> tun-device: "vague";
+    in-out property <bool> tun-device-editable: true;
     in-out property <string> tun-mtu: "9000";
-    in-out property <bool> tun-strict-route: true;
-    in-out property <bool> tun-auto-detect-interface: true;
-    in-out property <bool> tun-auto-route: true;
     in-out property <string> tun-exclude-address-summary: "暂无";
-    in-out property <string> tun-exclude-interface-summary: "暂无";
 
     in-out property <bool> uwp-supported: false;
     in-out property <[UwpRow]> uwp-apps: [];
     in-out property <string> uwp-search: "";
     in-out property <string> bypass-list-summary: "暂无";
 
-    in-out property <bool> core-dirty: false;
-    in-out property <bool> applying-core: false;
+    in-out property <[SelectItem]> probe-target-items: [];
+    in-out property <int> probe-target-index: -1;
+    in-out property <string> probe-target-show-text: "";
+    in-out property <bool> probe-target-valid: false;
+    in-out property <bool> probe-enabled: false;
+    in-out property <string> probe-connect-timeout-seconds: "3";
+    in-out property <bool> low-speed-enabled: false;
+    in-out property <string> probe-window-seconds: "5";
+    in-out property <string> probe-direct-kb-per-second: "50";
+    in-out property <string> probe-proxy-kb-per-second: "500";
+    in-out property <string> probe-skip-list-summary: "暂无";
+
+    in-out property <bool> settings-dirty: false;
+    in-out property <bool> applying-settings: false;
     in-out property <bool> operation-busy: false;
 
     in-out property <int> dialog-kind: 0;
     in-out property <int> dialog-list-kind: 0;
     in-out property <[ListEntry]> dialog-list-items: [];
-    in-out property <string> dialog-list-draft: "";
     in-out property <string> dialog-list-new-draft: "";
-    in-out property <string> port-mixed-draft: "";
-    in-out property <string> port-http-draft: "";
-    in-out property <string> port-socks-draft: "";
 
-    in-out property <bool> toast-visible: false;
-    in-out property <string> toast-message: "";
-    in-out property <int> toast-variant: 0;
-
+    callback select-tab(int);
     callback toggle-auto-start(bool);
     callback toggle-silent-start(bool);
+    callback change-theme(int);
     callback change-log-level(int);
     callback toggle-ipv6(bool);
     callback toggle-allow-lan(bool);
+    callback toggle-block-quic-proxy(bool);
     callback submit-bind-address(string);
-    callback open-ports();
-    callback submit-ports(string, string, string);
-    callback change-tun-stack(int);
+    callback submit-proxy-port(string);
     callback submit-tun-device(string);
     callback submit-tun-mtu(string);
-    callback toggle-tun-strict-route(bool);
-    callback toggle-tun-auto-detect-interface(bool);
-    callback toggle-tun-auto-route(bool);
     callback open-list(int);
     callback edit-list-item(int, string);
     callback add-list-item(string);
     callback remove-list-item(int);
-    callback save-list(int, string);
+    callback save-list(int);
     callback reset-list(int);
     callback open-uwp();
     callback search-uwp(string);
     callback toggle-uwp(string, bool);
     callback save-uwp();
     callback close-dialog();
-    callback apply-core();
+    callback apply-settings();
+    callback select-probe-target(int);
+    callback toggle-probe-enabled(bool);
+    callback submit-probe-connect-timeout-seconds(string);
+    callback toggle-low-speed-enabled(bool);
+    callback submit-probe-window-seconds(string);
+    callback submit-probe-direct-kb-per-second(string);
+    callback submit-probe-proxy-kb-per-second(string);
 }
 
 component SummaryText inherits Text {
@@ -161,8 +184,10 @@ export component SettingsPage inherits Rectangle {
                     { label: "核心设置" },
                     { label: "TUN 设置" },
                     { label: "代理设置" },
+                    { label: "探测设置" },
                 ];
                 current <=> SettingsModel.selected-tab;
+                changed(index) => { SettingsModel.select-tab(index); }
             }
 
             Rectangle {
@@ -179,7 +204,7 @@ export component SettingsPage inherits Rectangle {
 
                 height: parent.height;
                 content-width: self.width;
-                content-height: SettingsModel.core-dirty && has-save-btn-height > parent.height
+                content-height: SettingsModel.settings-dirty && has-save-btn-height > parent.height
                     ? has-save-btn-height
                     : body-content.preferred-height;
 
@@ -189,7 +214,7 @@ export component SettingsPage inherits Rectangle {
                             label: "开机自启";
                             Switch {
                                 checked <=> SettingsModel.auto-start;
-                                disabled: SettingsModel.operation-busy;
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
                                 toggled(value) => { SettingsModel.toggle-auto-start(value); }
                             }
                         }
@@ -198,7 +223,7 @@ export component SettingsPage inherits Rectangle {
                             label: "静默启动";
                             Switch {
                                 checked <=> SettingsModel.silent-start;
-                                disabled: SettingsModel.operation-busy;
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
                                 toggled(value) => { SettingsModel.toggle-silent-start(value); }
                             }
                         }
@@ -214,8 +239,8 @@ export component SettingsPage inherits Rectangle {
                                     { value: "dark", label: "深色" },
                                 ];
                                 selected-index <=> SettingsModel.theme-index;
-                                disabled: SettingsModel.operation-busy;
-                                changed(index) => { AppState.change-theme(index); }
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
+                                changed(index) => { SettingsModel.change-theme(index); }
                             }
                         }
                     }
@@ -234,7 +259,7 @@ export component SettingsPage inherits Rectangle {
                                     { value: "debug", label: "debug" },
                                 ];
                                 selected-index <=> SettingsModel.log-level-index;
-                                disabled: SettingsModel.applying-core;
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
                                 changed(index) => { SettingsModel.change-log-level(index); }
                             }
                         }
@@ -243,76 +268,30 @@ export component SettingsPage inherits Rectangle {
                             label: "允许 IPv6";
                             Switch {
                                 checked <=> SettingsModel.ipv6;
-                                disabled: SettingsModel.applying-core;
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
                                 toggled(value) => { SettingsModel.toggle-ipv6(value); }
                             }
                         }
 
-                        FormRow {
-                            label: "允许局域网";
-                            Switch {
-                                checked <=> SettingsModel.allow-lan;
-                                disabled: SettingsModel.applying-core;
-                                toggled(value) => { SettingsModel.toggle-allow-lan(value); }
-                            }
-                        }
-
-                        FormRow {
-                            label: "监听地址";
-                            Input {
-                                width: 220px;
-                                height: parent.form-height;
-                                text <=> SettingsModel.bind-address;
-                                enabled: !SettingsModel.applying-core;
-                                accepted(value) => { SettingsModel.submit-bind-address(value); }
-                            }
-                        }
-
-                        FormRow {
-                            label: "端口设置";
-                            SummaryText {
-                                text: SettingsModel.ports-summary;
-                            }
-
-                            Button {
-                                variant: ButtonVariant.outline;
-                                is-icon: true;
-                                disabled: SettingsModel.applying-core;
-                                clicked => { SettingsModel.open-ports(); }
-                                IconDisplay {
-                                    icon: IconSet.SquarePen;
-                                    size: Theme.typography-body;
-                                    stroke: Theme.ink-subtle;
-                                }
-                            }
-                        }
                     }
 
                     if SettingsModel.selected-tab == 2: VerticalLayout {
-                        FormRow {
-                            label: "协议栈";
-                            Select {
-                                width: 220px;
-                                height: parent.form-height;
-                                items: [
-                                    { value: "system", label: "system" },
-                                    { value: "gvisor", label: "gvisor" },
-                                    { value: "mixed", label: "mixed" },
-                                ];
-                                selected-index <=> SettingsModel.tun-stack-index;
-                                disabled: SettingsModel.applying-core;
-                                changed(index) => { SettingsModel.change-tun-stack(index); }
-                            }
-                        }
-
-                        FormRow {
+                        if SettingsModel.tun-device-editable: FormRow {
                             label: "网卡名称";
                             Input {
                                 width: 220px;
                                 height: parent.form-height;
                                 text <=> SettingsModel.tun-device;
-                                enabled: !SettingsModel.applying-core;
+                                enabled: !SettingsModel.applying-settings
+                                    && !SettingsModel.operation-busy;
+                                edited(value) => { SettingsModel.submit-tun-device(value); }
                                 accepted(value) => { SettingsModel.submit-tun-device(value); }
+                            }
+                        }
+                        if !SettingsModel.tun-device-editable: FormRow {
+                            label: "网卡名称";
+                            SummaryText {
+                                text: "由系统分配 utun 名称";
                             }
                         }
 
@@ -322,35 +301,10 @@ export component SettingsPage inherits Rectangle {
                                 width: 220px;
                                 height: parent.form-height;
                                 text <=> SettingsModel.tun-mtu;
-                                enabled: !SettingsModel.applying-core;
+                                enabled: !SettingsModel.applying-settings
+                                    && !SettingsModel.operation-busy;
+                                edited(value) => { SettingsModel.submit-tun-mtu(value); }
                                 accepted(value) => { SettingsModel.submit-tun-mtu(value); }
-                            }
-                        }
-
-                        FormRow {
-                            label: "严格路由";
-                            Switch {
-                                checked <=> SettingsModel.tun-strict-route;
-                                disabled: SettingsModel.applying-core;
-                                toggled(value) => { SettingsModel.toggle-tun-strict-route(value); }
-                            }
-                        }
-
-                        FormRow {
-                            label: "自动出口";
-                            Switch {
-                                checked <=> SettingsModel.tun-auto-detect-interface;
-                                disabled: SettingsModel.applying-core;
-                                toggled(value) => { SettingsModel.toggle-tun-auto-detect-interface(value); }
-                            }
-                        }
-
-                        FormRow {
-                            label: "自动路由";
-                            Switch {
-                                checked <=> SettingsModel.tun-auto-route;
-                                disabled: SettingsModel.applying-core;
-                                toggled(value) => { SettingsModel.toggle-tun-auto-route(value); }
                             }
                         }
 
@@ -360,49 +314,65 @@ export component SettingsPage inherits Rectangle {
                                 text: SettingsModel.tun-exclude-address-summary;
                             }
 
-                            Button {
-                                variant: ButtonVariant.outline;
-                                disabled: SettingsModel.applying-core;
+                            EditIconButton {
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
                                 clicked => { SettingsModel.open-list(0); }
-                                IconDisplay {
-                                    icon: IconSet.SquarePen;
-                                    size: Theme.typography-body;
-                                    stroke: Theme.ink-subtle;
-                                }
-                            }
-                        }
-
-                        FormRow {
-                            label: "排除接口";
-                            SummaryText {
-                                text: SettingsModel.tun-exclude-interface-summary;
-                            }
-
-                            Button {
-                                variant: ButtonVariant.outline;
-                                disabled: SettingsModel.applying-core;
-                                clicked => { SettingsModel.open-list(1); }
-                                IconDisplay {
-                                    icon: IconSet.SquarePen;
-                                    size: Theme.typography-body;
-                                    stroke: Theme.ink-subtle;
-                                }
                             }
                         }
                     }
 
                     if SettingsModel.selected-tab == 3: VerticalLayout {
+                        FormRow {
+                            label: "允许局域网";
+                            Switch {
+                                checked <=> SettingsModel.allow-lan;
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
+                                toggled(value) => { SettingsModel.toggle-allow-lan(value); }
+                            }
+                        }
+
+                        if SettingsModel.allow-lan: FormRow {
+                            label: "监听地址";
+                            Input {
+                                width: 220px;
+                                height: parent.form-height;
+                                text <=> SettingsModel.bind-address;
+                                enabled: !SettingsModel.applying-settings
+                                    && !SettingsModel.operation-busy;
+                                edited(value) => { SettingsModel.submit-bind-address(value); }
+                                accepted(value) => { SettingsModel.submit-bind-address(value); }
+                            }
+                        }
+
+                        FormRow {
+                            label: "代理端口";
+                            Input {
+                                width: 220px;
+                                height: parent.form-height;
+                                text <=> SettingsModel.proxy-port;
+                                enabled: !SettingsModel.applying-settings
+                                    && !SettingsModel.operation-busy;
+                                placeholder: "1 到 65535";
+                                edited(value) => { SettingsModel.submit-proxy-port(value); }
+                                accepted(value) => { SettingsModel.submit-proxy-port(value); }
+                            }
+                        }
+
+                        FormRow {
+                            label: "拦截 QUIC 代理出站";
+                            description: "拦截走代理的 UDP QUIC 握手以促使回退 TCP（直连不受影响，对新建连接生效）";
+                            Switch {
+                                checked <=> SettingsModel.block-quic-proxy;
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
+                                toggled(value) => { SettingsModel.toggle-block-quic-proxy(value); }
+                            }
+                        }
+
                         if SettingsModel.uwp-supported: FormRow {
                             label: "UWP 设置";
-                            Button {
-                                variant: ButtonVariant.outline;
-                                disabled: SettingsModel.operation-busy;
+                            EditIconButton {
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
                                 clicked => { SettingsModel.open-uwp(); }
-                                IconDisplay {
-                                    icon: IconSet.SquarePen;
-                                    size: Theme.typography-body;
-                                    stroke: Theme.ink-subtle;
-                                }
                             }
                         }
                         FormRow {
@@ -411,15 +381,134 @@ export component SettingsPage inherits Rectangle {
                                 text: SettingsModel.bypass-list-summary;
                             }
 
-                            Button {
-                                variant: ButtonVariant.outline;
-                                disabled: SettingsModel.operation-busy;
+                            EditIconButton {
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
                                 clicked => { SettingsModel.open-list(2); }
-                                IconDisplay {
-                                    icon: IconSet.SquarePen;
-                                    size: Theme.typography-body;
-                                    stroke: Theme.ink-subtle;
+                            }
+                        }
+                    }
+
+                    if SettingsModel.selected-tab == 4: VerticalLayout {
+                        FormRow {
+                            label: "自动代理探测";
+                            Switch {
+                                checked <=> SettingsModel.probe-enabled;
+                                disabled: SettingsModel.applying-settings
+                                    || SettingsModel.operation-busy
+                                    || (!SettingsModel.probe-target-valid && !SettingsModel.probe-enabled);
+                                toggled(value) => {
+                                    SettingsModel.toggle-probe-enabled(value);
                                 }
+                            }
+                        }
+
+                        FormRow {
+                            label: "探测代理";
+                            Select {
+                                width: 220px;
+                                height: parent.form-height;
+                                items: SettingsModel.probe-target-items;
+                                selected-index <=> SettingsModel.probe-target-index;
+                                show-text: SettingsModel.probe-target-show-text;
+                                placeholder: "请选择节点或策略组";
+                                disabled: SettingsModel.applying-settings
+                                    || SettingsModel.operation-busy
+                                    || SettingsModel.probe-target-items.length == 0;
+                                changed(index) => {
+                                    SettingsModel.select-probe-target(index);
+                                }
+                            }
+                        }
+
+                        FormRow {
+                            label: "连接超时（秒）";
+                            Input {
+                                width: 220px;
+                                height: parent.form-height;
+                                placeholder: "1 到 10";
+                                text <=> SettingsModel.probe-connect-timeout-seconds;
+                                enabled: !SettingsModel.applying-settings
+                                    && !SettingsModel.operation-busy;
+                                edited(value) => {
+                                    SettingsModel.submit-probe-connect-timeout-seconds(value);
+                                }
+                                accepted(value) => {
+                                    SettingsModel.submit-probe-connect-timeout-seconds(value);
+                                }
+                            }
+                        }
+
+                        FormRow {
+                            label: "低速探测";
+                            Switch {
+                                checked <=> SettingsModel.low-speed-enabled;
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
+                                toggled(value) => {
+                                    SettingsModel.toggle-low-speed-enabled(value);
+                                }
+                            }
+                        }
+
+                        if SettingsModel.low-speed-enabled: FormRow {
+                            label: "探测时长（秒）";
+                            Input {
+                                width: 220px;
+                                height: parent.form-height;
+                                text <=> SettingsModel.probe-window-seconds;
+                                enabled: !SettingsModel.applying-settings
+                                    && !SettingsModel.operation-busy;
+                                edited(value) => {
+                                    SettingsModel.submit-probe-window-seconds(value);
+                                }
+                                accepted(value) => {
+                                    SettingsModel.submit-probe-window-seconds(value);
+                                }
+                            }
+                        }
+
+                        if SettingsModel.low-speed-enabled: FormRow {
+                            label: "直连网速阈值（KB/s）";
+                            Input {
+                                width: 220px;
+                                height: parent.form-height;
+                                text <=> SettingsModel.probe-direct-kb-per-second;
+                                enabled: !SettingsModel.applying-settings
+                                    && !SettingsModel.operation-busy;
+                                edited(value) => {
+                                    SettingsModel.submit-probe-direct-kb-per-second(value);
+                                }
+                                accepted(value) => {
+                                    SettingsModel.submit-probe-direct-kb-per-second(value);
+                                }
+                            }
+                        }
+
+                        if SettingsModel.low-speed-enabled: FormRow {
+                            label: "代理网速阈值（KB/s）";
+                            Input {
+                                width: 220px;
+                                height: parent.form-height;
+                                text <=> SettingsModel.probe-proxy-kb-per-second;
+                                enabled: !SettingsModel.applying-settings
+                                    && !SettingsModel.operation-busy;
+                                edited(value) => {
+                                    SettingsModel.submit-probe-proxy-kb-per-second(value);
+                                }
+                                accepted(value) => {
+                                    SettingsModel.submit-probe-proxy-kb-per-second(value);
+                                }
+                            }
+                        }
+
+                        FormRow {
+                            label: "跳过探测";
+                            SummaryText {
+                                text: SettingsModel.probe-skip-list-summary;
+                            }
+
+                            EditIconButton {
+                                disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
+                                clicked => { SettingsModel.open-list(3); }
                             }
                         }
                     }
@@ -428,65 +517,21 @@ export component SettingsPage inherits Rectangle {
         }
     }
 
-    if SettingsModel.core-dirty: Button {
+    if SettingsModel.settings-dirty: Button {
         x: root.width - self.width - Theme.spacing-lg;
         y: root.height - self.height - Theme.spacing-lg;
         width: 120px;
-        text: "应用配置";
+        text: "应用设置";
         size: ButtonSize.lg;
         variant: ButtonVariant.default;
-        disabled: SettingsModel.applying-core;
-        clicked => { SettingsModel.apply-core(); }
-    }
-
-    ports-dialog := Dialog {
-        width: root.width;
-        height: root.height;
-        open: SettingsModel.dialog-kind == 1;
-        title: "端口设置";
-        dismissed => { SettingsModel.close-dialog(); }
-
-        VerticalLayout {
-            spacing: Theme.spacing-sm;
-            Input {
-                text <=> SettingsModel.port-mixed-draft;
-                placeholder: "混合端口（同时支持 HTTP 和 SOCKS）";
-            }
-
-            Input {
-                text <=> SettingsModel.port-http-draft;
-                placeholder: "HTTP 端口";
-            }
-
-            Input {
-                text <=> SettingsModel.port-socks-draft;
-                placeholder: "SOCKS 端口";
-            }
-
-            HorizontalLayout {
-                alignment: end;
-                spacing: Theme.spacing-xs;
-                Button {
-                    variant: ButtonVariant.ghost;
-                    text: "取消";
-                    clicked => { SettingsModel.close-dialog(); }
-                }
-
-                Button {
-                    text: "保存";
-                    clicked => {
-                        SettingsModel.submit-ports(SettingsModel.port-mixed-draft,
-                        SettingsModel.port-http-draft, SettingsModel.port-socks-draft);
-                    }
-                }
-            }
-        }
+        disabled: SettingsModel.applying-settings || SettingsModel.operation-busy;
+        clicked => { SettingsModel.apply-settings(); }
     }
 
     list-dialog := Dialog {
-        open: SettingsModel.dialog-kind == 2;
-        title: SettingsModel.dialog-list-kind == 0 ? "排除网段" :
-            (SettingsModel.dialog-list-kind == 1 ? "排除接口" : "跳过代理");
+        open: SettingsModel.dialog-kind == 1;
+        title: SettingsModel.dialog-list-kind == 0 ? "排除网段"
+            : SettingsModel.dialog-list-kind == 2 ? "跳过代理" : "跳过探测";
         dismissed => { SettingsModel.close-dialog(); }
         changed open => {
             content-list.content-y = 0;
@@ -506,7 +551,8 @@ export component SettingsPage inherits Rectangle {
                 for item[index] in SettingsModel.dialog-list-items: VerticalLayout {
                     ListEditorRow {
                         value: item.value;
-                        placeholder: "填写一项";
+                        placeholder: SettingsModel.dialog-list-kind == 0 ? "输入 IP CIDR"
+                            : SettingsModel.dialog-list-kind == 3 ? "路由规则，如 DOMAIN-SUFFIX,baidu.com" : "填写一项";
                         edited(value) => { SettingsModel.edit-list-item(index, value); }
                         removed => { SettingsModel.remove-list-item(index); }
                     }
@@ -522,14 +568,15 @@ export component SettingsPage inherits Rectangle {
             ListEditorRow {
                 value <=> SettingsModel.dialog-list-new-draft;
                 add-mode: true;
-                placeholder: "新增一项";
+                placeholder: SettingsModel.dialog-list-kind == 0 ? "新增 IP CIDR"
+                    : SettingsModel.dialog-list-kind == 3 ? "新增路由规则，如 DOMAIN-SUFFIX,baidu.com" : "新增一项";
                 added(value) => { SettingsModel.add-list-item(value); }
             }
 
             HorizontalLayout {
                 alignment: end;
                 spacing: Theme.spacing-xs;
-                if SettingsModel.dialog-list-kind == 0 || SettingsModel.dialog-list-kind == 2: Button {
+                if SettingsModel.dialog-list-kind == 0 || SettingsModel.dialog-list-kind == 2 || SettingsModel.dialog-list-kind == 3: Button {
                     variant: ButtonVariant.ghost;
                     text: "恢复默认";
                     clicked => {
@@ -545,8 +592,7 @@ export component SettingsPage inherits Rectangle {
                 Button {
                     text: "保存";
                     clicked => {
-                        SettingsModel.save-list(SettingsModel.dialog-list-kind,
-                        SettingsModel.dialog-list-draft);
+                        SettingsModel.save-list(SettingsModel.dialog-list-kind);
                     }
                 }
             }
@@ -556,7 +602,7 @@ export component SettingsPage inherits Rectangle {
     uwp-dialog := Dialog {
         width: root.width;
         height: root.height;
-        open: SettingsModel.dialog-kind == 3;
+        open: SettingsModel.dialog-kind == 2;
         title: "UWP 回环代理";
         dismissed => { SettingsModel.close-dialog(); }
 
@@ -614,16 +660,5 @@ export component SettingsPage inherits Rectangle {
                 }
             }
         }
-    }
-
-    Toaster {
-        x: 0px;
-        y: 0px;
-        width: root.width;
-        height: root.height;
-        shown <=> SettingsModel.toast-visible;
-        text: SettingsModel.toast-message;
-        variant: SettingsModel.toast-variant == 1 ? ToastVariant.success
-            : (SettingsModel.toast-variant == 2 ? ToastVariant.error : ToastVariant.default);
     }
 }

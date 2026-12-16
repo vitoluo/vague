@@ -1,15 +1,13 @@
-// 配置页面：卡片、CRUD 表单、运行配置查看和批量更新。
+// 配置页面：响应式拖拽卡片、多选启用、CRUD 表单、运行配置查看和批量更新。
 
 import { Theme } from "../theme.slint";
-import { Card, CardPadding, CardRadius } from "../components/card.slint";
+import { Card, CardRadius } from "../components/card.slint";
 import { Button, ButtonSize, ButtonVariant } from "../components/button.slint";
 import { Dialog } from "../components/dialog.slint";
 import { DropdownMenu } from "../components/dropdown-menu.slint";
-import { Input } from "../components/input.slint";
 import { ScrollView } from "../components/list-view.slint";
 import { ResponsiveGrid } from "../components/responsive-grid.slint";
-import { Select, SelectItem } from "../components/select.slint";
-import { Toaster, ToastVariant } from "../components/toast.slint";
+import { SourceFormDialog } from "../components/source-form-dialog.slint";
 import { IconDisplay, IconSet } from "@lucide";
 
 export struct ConfigRow {
@@ -17,14 +15,15 @@ export struct ConfigRow {
     enabled: bool,
     source-type: string,
     source-uri: string,
+    sort: int,
     path: string,
 }
 
 export global ConfigModel {
     in-out property <[ConfigRow]> configs: [];
+    in-out property <int> enabled-count: 0;
     in-out property <bool> loading: false;
     in-out property <bool> busy: false;
-    in-out property <string> error: "";
 
     in-out property <bool> form-open: false;
     in-out property <string> form-editing-path: "";
@@ -34,11 +33,9 @@ export global ConfigModel {
 
     in-out property <bool> runtime-open: false;
     in-out property <string> runtime-config: "";
-    in-out property <bool> toast-visible: false;
-    in-out property <string> toast-message: "";
-    in-out property <int> toast-variant: 0;
 
     callback toggle-enabled(string);
+    callback reorder(string, int);
     callback edit(string);
     callback update(string);
     callback delete(string);
@@ -52,23 +49,92 @@ export global ConfigModel {
 
 component ConfigCard inherits Card {
     in property <ConfigRow> data;
+    in property <int> source-index: -1;
+    in property <bool> is-dragging: false;
+    in property <bool> interactive: true;
     property <length> menu-width: 160px;
     property <length> badge-height: 18px;
     property <length> badge-padding: Theme.spacing-xs;
+    property <length> drag-threshold: 6px;
+    callback press-started();
+    callback press-ended();
+    callback drag-started(length, length);
+    callback drag-moved(length, length);
+    callback drag-released();
+    callback drag-cancelled();
+    property <bool> dragged: false;
+    property <bool> pointer-down: false;
+    property <bool> hovered: false;
+    property <length> press-x: 0px;
+    property <length> press-y: 0px;
 
     card-radius: CardRadius.lg;
     background: Theme.surface-1;
     border-color: Theme.hairline;
+    opacity: root.is-dragging ? 0.62 : 1.0;
 
-    TouchArea {
-        mouse-cursor: pointer;
-        clicked => { ConfigModel.toggle-enabled(root.data.path); }
+    if root.interactive: drag-touch := TouchArea {
+        mouse-cursor: root.is-dragging ? grabbing : pointer;
+        changed has-hover => { root.hovered = self.has-hover; }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down
+                && event.button == PointerEventButton.left) {
+                if (!ConfigModel.busy && !ConfigModel.loading) {
+                    root.pointer-down = true;
+                    root.dragged = false;
+                    root.press-x = self.mouse-x;
+                    root.press-y = self.mouse-y;
+                    root.press-started();
+                }
+            }
+            if (event.kind == PointerEventKind.move && root.pointer-down) {
+                if (!root.dragged
+                    && (Math.abs(self.mouse-x - root.press-x) > root.drag-threshold
+                        || Math.abs(self.mouse-y - root.press-y) > root.drag-threshold)) {
+                    root.dragged = true;
+                    root.drag-started(root.press-x, root.press-y);
+                    root.drag-moved(root.x + self.mouse-x, root.y + self.mouse-y);
+                } else if (root.dragged) {
+                    root.drag-moved(root.x + self.mouse-x, root.y + self.mouse-y);
+                }
+            }
+            if (event.kind == PointerEventKind.up
+                && event.button == PointerEventButton.left
+                && root.pointer-down) {
+                root.pointer-down = false;
+                if (root.dragged) {
+                    root.drag-released();
+                } else {
+                    root.press-ended();
+                }
+            }
+            if (event.kind == PointerEventKind.cancel) {
+                root.pointer-down = false;
+                root.dragged = false;
+                root.drag-cancelled();
+            }
+        }
+        clicked => {
+            if (!root.dragged && !ConfigModel.busy) {
+                ConfigModel.toggle-enabled(root.data.path);
+            }
+            root.dragged = false;
+        }
     }
 
     HorizontalLayout {
         padding-left: Theme.spacing-md;
         padding-right: Theme.spacing-md;
         spacing: Theme.spacing-sm;
+
+        VerticalLayout {
+            alignment: center;
+            drag-icon := IconDisplay {
+                icon: IconSet.GripVertical;
+                size: Theme.typography-body-lg;
+                stroke: root.hovered ? Theme.ink : Theme.ink-muted;
+            }
+        }
 
         VerticalLayout {
             horizontal-stretch: 1;
@@ -147,15 +213,72 @@ component ConfigCard inherits Card {
 }
 
 export component ConfigPage inherits Rectangle {
-    property <length> loading-height: 32px;
     property <length> action-offset: Theme.spacing-md;
+    property <int> drag-source-index: -1;
+    property <int> drag-target-index: -1;
+    property <length> drag-card-x: 0px;
+    property <length> drag-card-y: 0px;
+    property <length> drag-grab-x: 0px;
+    property <length> drag-grab-y: 0px;
+    property <bool> dragging: false;
+    property <bool> card-pressed: false;
+    property <bool> model-busy: ConfigModel.busy;
+    property <bool> model-loading: ConfigModel.loading;
 
-    property <[SelectItem]> type-items: [
-        { value: "http", label: "HTTP" },
-        { value: "file", label: "文件" },
-    ];
+    function clear-drag() {
+        root.drag-source-index = -1;
+        root.drag-target-index = -1;
+        root.drag-card-x = 0px;
+        root.drag-card-y = 0px;
+        root.drag-grab-x = 0px;
+        root.drag-grab-y = 0px;
+        root.dragging = false;
+        root.card-pressed = false;
+    }
+
+    function preview-index(index: int) -> int {
+        if (!root.dragging || root.drag-source-index < 0 || root.drag-target-index < 0
+            || root.drag-source-index == root.drag-target-index) {
+            return index;
+        }
+        if (index == root.drag-source-index) {
+            return root.drag-target-index;
+        }
+        if (root.drag-source-index < root.drag-target-index
+            && index > root.drag-source-index && index <= root.drag-target-index) {
+            return index - 1;
+        }
+        if (root.drag-source-index > root.drag-target-index
+            && index >= root.drag-target-index && index < root.drag-source-index) {
+            return index + 1;
+        }
+        return index;
+    }
+
+    function target-index(x: length, y: length) -> int {
+        let column = Math.floor(x / (grid.item-width + grid.gap));
+        let row = Math.floor(y / (grid.item-height + grid.gap));
+        let clamped-column = Math.max(0, Math.min(grid.column-count - 1, column));
+        let clamped-row = Math.max(0, row);
+        let raw-target = Math.max(
+            0,
+            Math.min(
+                ConfigModel.configs.length - 1,
+                clamped-row * grid.column-count + clamped-column));
+        if (root.drag-source-index < 0 || root.drag-source-index >= ConfigModel.configs.length) {
+            return raw-target;
+        }
+        if (ConfigModel.configs[root.drag-source-index].enabled) {
+            return Math.min(raw-target, Math.max(0, ConfigModel.enabled-count - 1));
+        }
+        return Math.max(
+            raw-target,
+            Math.min(ConfigModel.enabled-count, ConfigModel.configs.length - 1));
+    }
 
     Flickable {
+        interactive: !root.card-pressed && !root.dragging;
+
         VerticalLayout {
             padding: Theme.spacing-md;
             grid := ResponsiveGrid {
@@ -164,14 +287,72 @@ export component ConfigPage inherits Rectangle {
                 item-height: 68px;
 
                 for row[index] in ConfigModel.configs: ConfigCard {
-                    x: grid.item-x(index);
-                    y: grid.item-y(index);
+                    x: root.dragging && root.drag-source-index == index
+                        ? grid.item-x(index) : grid.item-x(root.preview-index(index));
+                    y: root.dragging && root.drag-source-index == index
+                        ? grid.item-y(index) : grid.item-y(root.preview-index(index));
                     width: grid.item-width;
                     height: grid.item-height;
+                    opacity: root.dragging && root.drag-source-index == index ? 0.0 : 1.0;
                     data: row;
+                    source-index: index;
+                    is-dragging: root.dragging && root.drag-source-index == index;
+                    press-started => { root.card-pressed = true; }
+                    press-ended => { root.card-pressed = false; }
+                    drag-started(grab-x, grab-y) => {
+                        if (!ConfigModel.busy && !ConfigModel.loading) {
+                            root.drag-source-index = index;
+                            root.drag-target-index = index;
+                            root.drag-grab-x = grab-x;
+                            root.drag-grab-y = grab-y;
+                            root.drag-card-x = grid.item-x(index);
+                            root.drag-card-y = grid.item-y(index);
+                            root.dragging = true;
+                        }
+                    }
+                    drag-moved(x, y) => {
+                        if (root.dragging && root.drag-source-index == index) {
+                            root.drag-card-x = x - root.drag-grab-x;
+                            root.drag-card-y = y - root.drag-grab-y;
+                            root.drag-target-index = root.target-index(x, y);
+                        }
+                    }
+                    drag-released => {
+                        if (root.dragging && root.drag-source-index == index
+                            && root.drag-target-index != root.drag-source-index
+                            && root.drag-source-index >= 0
+                            && root.drag-source-index < ConfigModel.configs.length) {
+                            let path = ConfigModel.configs[root.drag-source-index].path;
+                            let target = root.drag-target-index;
+                            root.clear-drag();
+                            ConfigModel.reorder(path, target);
+                        } else {
+                            root.clear-drag();
+                        }
+                    }
+                    drag-cancelled => { root.clear-drag(); }
+                }
+
+                if root.dragging && root.drag-source-index >= 0: ConfigCard {
+                    x: root.drag-card-x;
+                    y: root.drag-card-y;
+                    width: grid.item-width;
+                    height: grid.item-height;
+                    z: 1;
+                    interactive: false;
+                    data: ConfigModel.configs[root.drag-source-index];
+                    source-index: root.drag-source-index;
+                    is-dragging: true;
                 }
             }
         }
+    }
+
+    changed model-busy => {
+        if (root.model-busy) { root.clear-drag(); }
+    }
+    changed model-loading => {
+        if (root.model-loading) { root.clear-drag(); }
     }
 
     if !ConfigModel.loading && ConfigModel.configs.length == 0: Text {
@@ -220,6 +401,7 @@ export component ConfigPage inherits Rectangle {
             is-icon: true;
             rounded: true;
             tips: "新建配置";
+            disabled: ConfigModel.busy;
             clicked => { ConfigModel.open-add(); }
             IconDisplay {
                 icon: IconSet.Plus;
@@ -229,100 +411,29 @@ export component ConfigPage inherits Rectangle {
         }
     }
 
-    Dialog {
+    SourceFormDialog {
         width: root.width;
         height: root.height;
         open <=> ConfigModel.form-open;
-        title: ConfigModel.form-editing-path == "" ? "添加配置" : "编辑配置";
-        close-label: "关闭";
-        dismissed => { ConfigModel.cancel-form(); }
-
-        VerticalLayout {
-            spacing: Theme.spacing-xs;
-            Text {
-                text: "配置名称";
-                color: Theme.ink-subtle;
-                font-size: Theme.typography-caption;
-            }
-
-            Input {
-                width: parent.width;
-                text <=> ConfigModel.form-name;
-                placeholder: "留空自动取文件名";
-            }
-
-            Text {
-                text: "类型";
-                color: Theme.ink-subtle;
-                font-size: Theme.typography-caption;
-            }
-
-            Select {
-                width: parent.width;
-                items: root.type-items;
-                selected-index <=> ConfigModel.form-type-index;
-            }
-
-            if ConfigModel.form-type-index == 0: Text {
-                text: "下载地址";
-                color: Theme.ink-subtle;
-                font-size: Theme.typography-caption;
-            }
-            if ConfigModel.form-type-index == 0: Input {
-                width: parent.width;
-                text <=> ConfigModel.form-source;
-                placeholder: "https://...";
-            }
-            if ConfigModel.form-type-index == 1: Text {
-                text: "配置文件";
-                color: Theme.ink-subtle;
-                font-size: Theme.typography-caption;
-            }
-            if ConfigModel.form-type-index == 1: HorizontalLayout {
-                spacing: Theme.spacing-xs;
-                Input {
-                    horizontal-stretch: 1;
-                    text <=> ConfigModel.form-source;
-                    read-only: true;
-                    placeholder: "请选择本地 YAML 文件";
-                }
-
-                Button {
-                    text: "选择";
-                    variant: ButtonVariant.secondary;
-                    clicked => { ConfigModel.choose-file(); }
-                }
-            }
-            HorizontalLayout {
-                alignment: end;
-                spacing: Theme.spacing-xs;
-                Button {
-                    text: "取消";
-                    variant: ButtonVariant.ghost;
-                    clicked => { ConfigModel.cancel-form(); }
-                }
-
-                Button {
-                    text: "保存";
-                    variant: ButtonVariant.default;
-                    disabled: ConfigModel.busy;
-                    clicked => {
-                        ConfigModel.submit-form(
-                            ConfigModel.form-editing-path,
-                            ConfigModel.form-name,
-                            ConfigModel.form-type-index == 0 ? "http" : "file",
-                            ConfigModel.form-source);
-                    }
-                }
-            }
+        editing-path: ConfigModel.form-editing-path;
+        name <=> ConfigModel.form-name;
+        type-index <=> ConfigModel.form-type-index;
+        source <=> ConfigModel.form-source;
+        busy: ConfigModel.busy;
+        add-title: "添加配置";
+        edit-title: "编辑配置";
+        name-label: "配置名称";
+        file-label: "配置文件";
+        choose-file => { ConfigModel.choose-file(); }
+        cancel => { ConfigModel.cancel-form(); }
+        submit(editing-path, name, source-type, source-uri) => {
+            ConfigModel.submit-form(editing-path, name, source-type, source-uri);
         }
     }
 
     Dialog {
         open <=> ConfigModel.runtime-open;
         title: "运行配置";
-        description: "data/runtime/config.yaml 的实际内容";
-        close-label: "关闭";
         dismissed => { ConfigModel.runtime-open = false; }
 
         ScrollView {
@@ -337,14 +448,5 @@ export component ConfigPage inherits Rectangle {
                 wrap: word-wrap;
             }
         }
-    }
-
-    Toaster {
-        width: root.width;
-        height: root.height;
-        shown <=> ConfigModel.toast-visible;
-        text: ConfigModel.toast-message;
-        variant: ConfigModel.toast-variant == 1 ? ToastVariant.success
-            : (ConfigModel.toast-variant == 2 ? ToastVariant.error : ToastVariant.default);
     }
 }

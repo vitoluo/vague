@@ -1,15 +1,14 @@
 import { Theme } from "../theme.slint";
-import { Button, ButtonSize, ButtonVariant } from "../components/button.slint";
+import { Button, ButtonVariant } from "../components/button.slint";
 import { Dialog } from "../components/dialog.slint";
-import { Input } from "../components/input.slint";
+import { SearchInput } from "../components/search-input.slint";
 import { ListView } from "../components/list-view.slint";
 import {
     Table,
     TableBodyRow,
     TableRow as ConnectionRow,
 } from "../components/table.slint";
-import { Tabs, TabItem, TabsVariant } from "../components/tabs.slint";
-import { Toaster, ToastVariant } from "../components/toast.slint";
+import { Tabs, TabsVariant } from "../components/tabs.slint";
 import { IconDisplay, IconSet } from "@lucide";
 
 export { ConnectionRow }
@@ -25,14 +24,9 @@ export global ConnectionsModel {
     in-out property <string> query: "";
     in-out property <int> sort-column: -1;
     in-out property <int> sort-direction: 0;
-    in-out property <bool> loading: false;
     in-out property <bool> busy: false;
     in-out property <string> error: "";
     in-out property <bool> detail-open: false;
-    in-out property <string> detail-title: "连接详情";
-    in-out property <bool> toast-visible: false;
-    in-out property <string> toast-message: "";
-    in-out property <int> toast-variant: 0;
 
     callback select-tab(int);
     callback search-changed(string);
@@ -69,30 +63,11 @@ export component ConnectionsPage inherits Rectangle {
         HorizontalLayout {
             spacing: Theme.spacing-xs;
 
-            search-box := Rectangle {
+            SearchInput {
                 horizontal-stretch: 1;
-                background: Theme.surface-2;
-                border-width: Theme.border-width;
-                border-color: Theme.hairline;
-                border-radius: Theme.rounded-md;
-
-                IconDisplay {
-                    x: Theme.spacing-sm;
-                    y: (parent.height - self.height) / 2;
-                    icon: IconSet.Search;
-                    size: Theme.typography-body;
-                    stroke: Theme.ink-subtle;
-                }
-
-                Input {
-                    x: 32px;
-                    width: parent.width - 32px;
-                    background: transparent;
-                    border-width: 0px;
-                    text <=> ConnectionsModel.query;
-                    placeholder: "搜索主机或规则";
-                    edited => { ConnectionsModel.search-changed(self.text); }
-                }
+                text <=> ConnectionsModel.query;
+                placeholder: "搜索主机或规则";
+                edited => { ConnectionsModel.search-changed(self.text); }
             }
 
             if ConnectionsModel.tab == 0: Button {
@@ -172,8 +147,7 @@ export component ConnectionsPage inherits Rectangle {
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
-            if !ConnectionsModel.loading && ConnectionsModel.error == ""
-                && ConnectionsModel.rows.length == 0: Text {
+            if ConnectionsModel.error == "" && ConnectionsModel.rows.length == 0: Text {
                 text: "暂无连接";
                 color: Theme.ink-subtle;
                 font-size: Theme.typography-body-sm;
@@ -185,8 +159,7 @@ export component ConnectionsPage inherits Rectangle {
 
     Dialog {
         open <=> ConnectionsModel.detail-open;
-        title: ConnectionsModel.detail-title;
-        close-label: "关闭";
+        title: "连接详情";
         dismissed => { ConnectionsModel.close-detail(); }
 
         ListView {
@@ -210,14 +183,5 @@ export component ConnectionsPage inherits Rectangle {
                 }
             }
         }
-    }
-
-    Toaster {
-        width: root.width;
-        height: root.height;
-        shown <=> ConnectionsModel.toast-visible;
-        text: ConnectionsModel.toast-message;
-        variant: ConnectionsModel.toast-variant == 1 ? ToastVariant.success
-            : (ConnectionsModel.toast-variant == 2 ? ToastVariant.error : ToastVariant.default);
     }
 }

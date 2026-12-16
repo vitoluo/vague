@@ -1,0 +1,118 @@
+// 新增/编辑配置与覆写源的通用表单弹窗。
+
+import { Theme } from "../theme.slint";
+import { Button, ButtonVariant } from "button.slint";
+import { Dialog } from "dialog.slint";
+import { Input } from "input.slint";
+import { Select, SelectItem } from "select.slint";
+
+export component SourceFormDialog inherits Rectangle {
+    in-out property <bool> open: false;
+    in property <string> editing-path: "";
+    in-out property <string> name: "";
+    in-out property <int> type-index: 1;
+    in-out property <string> source: "";
+    in property <bool> busy: false;
+    in property <string> add-title;
+    in property <string> edit-title;
+    in property <string> name-label;
+    in property <string> file-label;
+
+    callback choose-file();
+    callback cancel();
+    callback submit(string, string, string, string);
+
+    property <[SelectItem]> type-items: [
+        { value: "http", label: "HTTP" },
+        { value: "file", label: "文件" },
+    ];
+
+    Dialog {
+        width: root.width;
+        height: root.height;
+        open <=> root.open;
+        title: root.editing-path == "" ? root.add-title : root.edit-title;
+        dismissed => { root.cancel(); }
+
+        VerticalLayout {
+            spacing: Theme.spacing-xs;
+            Text {
+                text: root.name-label;
+                color: Theme.ink-subtle;
+                font-size: Theme.typography-caption;
+            }
+
+            Input {
+                width: parent.width;
+                text <=> root.name;
+                placeholder: "留空自动生成随机文件名";
+            }
+
+            Text {
+                text: "类型";
+                color: Theme.ink-subtle;
+                font-size: Theme.typography-caption;
+            }
+
+            Select {
+                width: parent.width;
+                items: root.type-items;
+                selected-index <=> root.type-index;
+            }
+
+            if root.type-index == 0: Text {
+                text: "下载地址";
+                color: Theme.ink-subtle;
+                font-size: Theme.typography-caption;
+            }
+            if root.type-index == 0: Input {
+                width: parent.width;
+                text <=> root.source;
+                placeholder: "https://...";
+            }
+            if root.type-index == 1: Text {
+                text: root.file-label;
+                color: Theme.ink-subtle;
+                font-size: Theme.typography-caption;
+            }
+            if root.type-index == 1: HorizontalLayout {
+                spacing: Theme.spacing-xs;
+                Input {
+                    horizontal-stretch: 1;
+                    text <=> root.source;
+                    read-only: true;
+                    placeholder: "请选择本地 YAML 文件";
+                }
+
+                Button {
+                    text: "选择";
+                    variant: ButtonVariant.secondary;
+                    disabled: root.busy;
+                    clicked => { root.choose-file(); }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: Theme.spacing-xs;
+                Button {
+                    text: "取消";
+                    variant: ButtonVariant.ghost;
+                    clicked => { root.cancel(); }
+                }
+
+                Button {
+                    text: "保存";
+                    variant: ButtonVariant.default;
+                    disabled: root.busy;
+                    clicked => {
+                        root.submit(
+                            root.editing-path,
+                            root.name,
+                            root.type-index == 0 ? "http" : "file",
+                            root.source);
+                    }
+                }
+            }
+        }
+    }
+}

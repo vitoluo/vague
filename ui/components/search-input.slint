@@ -1,0 +1,34 @@
+// 通用带图标搜索输入框。
+
+import { Theme } from "../theme.slint";
+import { Input } from "input.slint";
+import { IconDisplay, IconSet } from "@lucide";
+
+export component SearchInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    callback edited(string);
+
+    background: Theme.surface-2;
+    border-width: Theme.border-width;
+    border-color: Theme.hairline;
+    border-radius: Theme.rounded-md;
+
+    IconDisplay {
+        x: Theme.spacing-sm;
+        y: (parent.height - self.height) / 2;
+        icon: IconSet.Search;
+        size: Theme.typography-body;
+        stroke: Theme.ink-subtle;
+    }
+
+    Input {
+        x: 32px;
+        width: parent.width - 32px;
+        background: transparent;
+        border-width: 0px;
+        text <=> root.text;
+        placeholder: root.placeholder;
+        edited(value) => { root.edited(value); }
+    }
+}

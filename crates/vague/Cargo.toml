@@ -1,0 +1,49 @@
+[package]
+name = "vague"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+autotests = false
+
+[features]
+integration-tests = []
+
+[dependencies]
+aes-gcm.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+interprocess.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+sysinfo.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+vague-common.workspace = true
+vague-platform = { workspace = true, features = ["desktop"] }
+vague-core.workspace = true
+vague-helper.workspace = true
+slint.workspace = true
+
+[build-dependencies]
+lucide-slint.workspace = true
+slint-build.workspace = true
+
+[dev-dependencies]
+shadowsocks.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "clash_core"
+path = "tests/clash_core.rs"
+required-features = ["integration-tests"]

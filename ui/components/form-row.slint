@@ -3,20 +3,42 @@ import { Separator } from "separator.slint";
 
 export component FormRow inherits VerticalLayout {
     in property <string> label;
+    in property <string> description: "";
     in property <bool> has-separator: true;
 
     in-out property <length> form-height: Theme.button-md;
 
     HorizontalLayout {
-        height: form-height + 2 * Theme.spacing-sm;
+        min-height: form-height + 2 * Theme.spacing-sm;
         padding: Theme.spacing-sm;
         spacing: Theme.spacing-sm;
         alignment: space-between;
         cross-axis-alignment: center;
-        Text {
+
+        if root.description == "": Text {
             text: root.label;
             color: Theme.ink;
             font-size: Theme.typography-body-sm;
+        }
+
+        if root.description != "": VerticalLayout {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            alignment: center;
+
+            Text {
+                text: root.label;
+                color: Theme.ink;
+                font-size: Theme.typography-body-sm;
+            }
+
+            Text {
+                text: root.description;
+                color: Theme.ink-subtle;
+                font-size: Theme.typography-caption;
+                wrap: word-wrap;
+            }
         }
 
         @children

@@ -1,0 +1,78 @@
+[package]
+name = "vague-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+autotests = false
+
+[features]
+integration-tests = []
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+hex.workspace = true
+ipnet.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+vague-common.workspace = true
+vague-platform.workspace = true
+aes.workspace = true
+bytes.workspace = true
+dnsbox.workspace = true
+fpe.workspace = true
+futures-util.workspace = true
+guess.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+lru.workspace = true
+netstack-smoltcp.workspace = true
+rand.workspace = true
+route_manager.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+shadowsocks.workspace = true
+smoltcp.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tun-rs.workspace = true
+unicase.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+rcgen.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+osdns.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+netlink-packet-core.workspace = true
+netlink-packet-route.workspace = true
+netlink-sys.workspace = true
+rtnetlink.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+md-5.workspace = true
+
+[[test]]
+name = "http_proxy"
+path = "tests/http_proxy.rs"
+required-features = ["integration-tests"]
+[[test]]
+name = "proxy_listener"
+path = "tests/proxy_listener.rs"
+required-features = ["integration-tests"]
+[[test]]
+name = "traffic_pipeline"
+path = "tests/traffic_pipeline.rs"
+required-features = ["integration-tests"]

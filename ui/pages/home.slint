@@ -1,11 +1,10 @@
 import { Theme } from "../theme.slint";
-import { Card, CardPadding, CardRadius } from "../components/card.slint";
+import { Card, CardRadius } from "../components/card.slint";
 import { IconDisplay, IconSet } from "@lucide";
 import { Switch } from "../components/switch.slint";
 import { Select } from "../components/select.slint";
 import { Button, ButtonSize, ButtonVariant } from "../components/button.slint";
 import { ResponsiveGrid } from "../components/responsive-grid.slint";
-import { Toaster, ToastVariant } from "../components/toast.slint";
 
 export global HomeModel {
     in-out property <string> platform-name: "—";
@@ -23,10 +22,6 @@ export global HomeModel {
     in-out property <bool> client-update-visible: false;
     in-out property <string> client-update-tooltip: "";
     in-out property <string> client-update-url: "";
-    in-out property <string> zashboard-url: "";
-    in-out property <bool> toast-visible: false;
-    in-out property <string> toast-message: "";
-    in-out property <int> toast-variant: 0;
 
     callback change-mode(int);
     callback copy-env(int);
@@ -34,7 +29,6 @@ export global HomeModel {
     callback toggle-tun();
     callback restart-core();
     callback update-core();
-    callback open-online-panel();
     callback open-client-update();
 }
 
@@ -51,7 +45,6 @@ component HomeCard inherits Card {
     in property <string> update-tips: "";
     callback action(int);
     callback update-action();
-    property <length> link-height: 32px;
 
     card-radius: CardRadius.lg;
 
@@ -153,7 +146,7 @@ component HomeCard inherits Card {
                 }
             }
 
-            if root.kind != 1 && root.kind != 2 && root.kind != 6: Text {
+            if root.kind != 1 && root.kind != 2: Text {
                 text: root.value;
                 color: root.kind == 5
                     ? (root.running ? Theme.semantic-success : Theme.semantic-danger)
@@ -165,13 +158,6 @@ component HomeCard inherits Card {
                 if self.preferred-width > self.width: Tooltip {
                     text: @markdown("\{root.value}");
                 }
-            }
-
-            if root.kind == 6: Button {
-                variant: ButtonVariant.link;
-                hpad: 0px;
-                text: root.value;
-                clicked => { root.action(0); }
             }
         }
 
@@ -190,7 +176,7 @@ export component HomePage inherits Rectangle {
             padding: Theme.spacing-md;
             spacing: Theme.spacing-sm;
             grid := ResponsiveGrid {
-                item-count: 11;
+                item-count: 9;
                 item-height: 100px;
 
                 HomeCard {
@@ -296,27 +282,7 @@ export component HomePage inherits Rectangle {
                     update-tips: HomeModel.client-update-tooltip;
                     update-action => { HomeModel.open-client-update(); }
                 }
-
-                HomeCard {
-                    x: grid.item-x(9);
-                    y: grid.item-y(9);
-                    width: grid.item-width;
-                    height: grid.item-height;
-                    label: "在线面板";
-                    value: "打开 Zashboard";
-                    kind: 6;
-                    action(_) => { HomeModel.open-online-panel(); }
-                }
             }
         }
-    }
-
-    Toaster {
-        width: root.width;
-        height: root.height;
-        shown <=> HomeModel.toast-visible;
-        text: HomeModel.toast-message;
-        variant: HomeModel.toast-variant == 1 ? ToastVariant.success
-            : (HomeModel.toast-variant == 2 ? ToastVariant.error : ToastVariant.default);
     }
 }

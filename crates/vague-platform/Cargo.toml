@@ -1,0 +1,38 @@
+[package]
+name = "vague-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+desktop = ["dep:arboard", "dep:auto-launch", "dep:dark-light", "dep:display-info", "dep:rfd", "dep:sysinfo", "dep:sysproxy", "dep:webbrowser", "dep:tokio"]
+
+[dependencies]
+route_manager.workspace = true
+socket2.workspace = true
+tun-rs.workspace = true
+sysinfo = { workspace = true, optional = true }
+arboard = { workspace = true, optional = true }
+auto-launch = { workspace = true, optional = true }
+dark-light = { workspace = true, optional = true }
+display-info = { workspace = true, optional = true }
+rfd = { workspace = true, optional = true }
+sysproxy = { workspace = true, optional = true }
+webbrowser = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["process"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nftables.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wfp.workspace = true
+windows-sys.workspace = true
+rand.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation.workspace = true
+system-configuration.workspace = true

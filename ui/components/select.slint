@@ -76,8 +76,7 @@ export component Select inherits Rectangle {
                 overflow: elide;
 
                 if self.preferred-width > self.width: Tooltip {
-                    text: @markdown("\{root.selected-index >= 0 && root.selected-index < root.items.length
-                        ? root.items[root.selected-index].label : root.placeholder}");
+                    text: @markdown("\{trigger-label.text}");
                 }
             }
 

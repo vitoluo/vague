@@ -15,7 +15,7 @@ export component ClashTray inherits SystemTrayIcon {
     icon: root.system-proxy
         ? (root.tun-proxy ? root.white-icon : root.green-icon)
         : (root.tun-proxy ? root.blue-icon : root.gray-icon);
-    tooltip: "Clash UI";
+    tooltip: "vague";
     clicked => { show-main(); }
 
     Menu {

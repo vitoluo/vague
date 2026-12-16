@@ -128,14 +128,6 @@ export component ScrollView inherits Rectangle {
 export component ListView inherits ScrollView {
     in property <bool> auto-scroll: false;
 
-    public function reset-content() {
-        root.content-y = 0;
-    }
-
-    public function set-content(content-y: length) {
-        root.content-y = content-y;
-    }
-
     public function scroll-to-end() {
         root.content-y = min(0px, root.visible-height - root.content-height);
     }

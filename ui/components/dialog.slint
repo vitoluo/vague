@@ -7,7 +7,6 @@ import { IconDisplay, IconSet } from "@lucide";
 export component DialogPanel inherits Rectangle {
     in property <string> title;
     in property <string> description;
-    in property <string> close-label: "关闭";
     in property <bool> trap-focus: true;
     callback closed();
 
@@ -96,7 +95,6 @@ export component Dialog inherits Rectangle {
     in property <string> title;
     in property <string> description;
     in property <bool> dismiss-on-backdrop: true;
-    in property <string> close-label: "关闭";
     callback dismissed();
 
     background: transparent;
@@ -122,7 +120,6 @@ export component Dialog inherits Rectangle {
         visible: root.open;
         title: root.title;
         description: root.description;
-        close-label: root.close-label;
         closed => {
             root.open = false;
             root.dismissed();

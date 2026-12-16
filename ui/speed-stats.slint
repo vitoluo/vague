@@ -1,16 +1,13 @@
-// 网速统计组件（task 005）：导航区底部实时上传/下载曲线 + 两行自适应单位文本。
+// 网速统计组件：导航区底部实时上传/下载曲线 + 两行自适应单位文本。
 //
-// 状态由 src/speed_stats.rs 经 SpeedModel 全局写入；本组件只读 SpeedModel 与 Theme。
-//
-// 注意：本组件在 task 007 之前临时内嵌于 MainWindow 底部占位区，
-//       待导航区框架（007）完成后迁入导航区底部，并移除此处临时嵌入（见 main.slint 标注）。
+// 状态由 crates/vague/src/controller/speed_stats.rs 经 SpeedModel 全局写入；本组件只读 SpeedModel 与 Theme。
 //
 // 曲线采用 Path + viewbox 实现：坐标在 0..CHART_W × 0..CHART_H 内由 Rust 生成，
-// 经 viewbox 缩放铺满容器，因此宽度自适应。CHART_W / CHART_H 须与 src/speed_stats.rs 保持一致。
+// 经 viewbox 缩放铺满容器，因此宽度自适应。CHART_W / CHART_H 须与控制器常量保持一致。
 
 import { Theme } from "theme.slint";
 
-// 图表逻辑尺寸：CHART_W=176 / CHART_H=56，须与 src/speed_stats.rs 中的常量保持一致。
+// 图表逻辑尺寸：CHART_W=176 / CHART_H=56，须与 crates/vague/src/controller/speed_stats.rs 中的常量保持一致。
 
 // 网速统计状态容器（由 Rust 写入）。定义为 export global 以便 Rust 侧生成类型。
 export global SpeedModel {
@@ -28,7 +25,7 @@ export global SpeedModel {
 export component SpeedStats inherits Rectangle {
     property <length> dot-size: 8px;
     property <length> desc-size: 10px;
-    property <length> line-width: 1.6px;
+    property <length> line-width: 1px;
     property <float> viewbox-width: 176.0;
     property <float> viewbox-height: 56.0;
 

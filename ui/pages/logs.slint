@@ -1,9 +1,9 @@
 import { Theme } from "../theme.slint";
 import { Button, ButtonVariant } from "../components/button.slint";
 import { IconDisplay, IconSet } from "@lucide";
-import { Input } from "../components/input.slint";
-import { Select, SelectItem } from "../components/select.slint";
-import { Tabs, TabItem, TabsVariant } from "../components/tabs.slint";
+import { SearchInput } from "../components/search-input.slint";
+import { Select } from "../components/select.slint";
+import { Tabs, TabsVariant } from "../components/tabs.slint";
 import { ListView } from "../components/list-view.slint";
 import { Separator } from "../components/separator.slint";
 
@@ -20,7 +20,6 @@ export global LogsModel {
     in-out property <int> all-level-index: 2;
     in-out property <string> query: "";
     in-out property <bool> paused: false;
-    in-out property <int> scroll-revision: 0;
 
     callback select-tab(int);
     callback select-all-level(int);
@@ -63,30 +62,11 @@ export component LogsPage inherits Rectangle {
         HorizontalLayout {
             spacing: Theme.spacing-xs;
 
-            search-box := Rectangle {
+            SearchInput {
                 horizontal-stretch: 1;
-                background: Theme.surface-2;
-                border-width: Theme.border-width;
-                border-color: Theme.hairline;
-                border-radius: Theme.rounded-md;
-
-                IconDisplay {
-                    x: Theme.spacing-sm;
-                    y: (parent.height - self.height) / 2;
-                    icon: IconSet.Search;
-                    size: Theme.typography-body;
-                    stroke: Theme.ink-subtle;
-                }
-
-                Input {
-                    x: 32px;
-                    width: parent.width - 32px;
-                    background: transparent;
-                    border-width: 0px;
-                    text <=> LogsModel.query;
-                    placeholder: "搜索日志";
-                    edited => { LogsModel.search-changed(self.text); }
-                }
+                text <=> LogsModel.query;
+                placeholder: "搜索日志";
+                edited => { LogsModel.search-changed(self.text); }
             }
 
             if LogsModel.selected-tab == 0: Select {

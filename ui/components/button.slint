@@ -3,7 +3,6 @@
 // is-icon 为 true 时居中渲染 @lucide 图标，其余交互/属性/回调不变。
 
 import { Theme } from "../theme.slint";
-import { IconDisplay, IconSet } from "@lucide";
 import { FocusRing } from "focus-ring.slint";
 
 export enum ButtonVariant {
@@ -12,9 +11,6 @@ export enum ButtonVariant {
     secondary,
     ghost,
     link,
-    destructive,
-    glow,
-    glass,
 }
 
 export enum ButtonSize {
@@ -56,53 +52,38 @@ export component Button inherits Rectangle {
 
     // 各变体配色（rest/hover 两态，统一引用 Theme.*）。
     property <color> bg-rest:
-        variant == ButtonVariant.outline ? Theme.surface-2 :
-        variant == ButtonVariant.secondary ? Theme.surface-2 :
-        variant == ButtonVariant.ghost ? transparent :
-        variant == ButtonVariant.link ? transparent :
-        variant == ButtonVariant.destructive ? Theme.semantic-danger :
-        variant == ButtonVariant.glass ? Theme.surface-2 :
-        /* default | glow */                   Theme.primary;
+        variant == ButtonVariant.outline || variant == ButtonVariant.secondary ? Theme.surface-2 :
+        variant == ButtonVariant.ghost || variant == ButtonVariant.link ? transparent :
+        Theme.primary;
 
     in property <color> bg-hover:
         variant == ButtonVariant.outline ? Theme.surface-2 :
-        variant == ButtonVariant.secondary ? Theme.hover :
-        variant == ButtonVariant.ghost ? Theme.hover :
+        variant == ButtonVariant.secondary || variant == ButtonVariant.ghost ? Theme.hover :
         variant == ButtonVariant.link ? transparent :
-        variant == ButtonVariant.destructive ? Theme.hover :
-        variant == ButtonVariant.glass ? Theme.hover :
-        /* default | glow */                   Theme.primary-hover;
+        Theme.primary-hover;
 
     property <length> border-w:
-        variant == ButtonVariant.outline
-        || variant == ButtonVariant.secondary
-        || variant == ButtonVariant.glass ? Theme.border-width : 0px;
+        variant == ButtonVariant.outline || variant == ButtonVariant.secondary
+        ? Theme.border-width : 0px;
     property <color> border-rest:
-        variant == ButtonVariant.outline
-        || variant == ButtonVariant.secondary
-        || variant == ButtonVariant.glass
+        variant == ButtonVariant.outline || variant == ButtonVariant.secondary
         ? Theme.hairline : transparent;
     property <color> border-hover:
         variant == ButtonVariant.secondary ? Theme.hairline :
-        variant == ButtonVariant.outline || variant == ButtonVariant.glass
-        ? Theme.hairline-strong : transparent;
+        variant == ButtonVariant.outline ? Theme.hairline-strong : transparent;
 
     property <color> fg-rest:
-        variant == ButtonVariant.default || variant == ButtonVariant.glow
-        ? Theme.on-primary :
-        variant == ButtonVariant.destructive ? Theme.semantic-danger :
+        variant == ButtonVariant.default ? Theme.on-primary :
         variant == ButtonVariant.link ? Theme.primary :
         variant == ButtonVariant.ghost || variant == ButtonVariant.outline
         ? Theme.ink-subtle :
-        /* secondary | glass */                Theme.ink;
+        Theme.ink;
     property <color> fg-hover:
-        variant == ButtonVariant.default || variant == ButtonVariant.glow
-        ? Theme.on-primary :
-        variant == ButtonVariant.destructive ? Theme.semantic-danger :
+        variant == ButtonVariant.default ? Theme.on-primary :
         variant == ButtonVariant.link ? Theme.primary-hover :
         variant == ButtonVariant.ghost || variant == ButtonVariant.outline
         ? Theme.ink-subtle :
-        /* secondary | glass */                Theme.ink;
+        Theme.ink;
 
     out property <bool> interactive-hover: touch.has-hover && !disabled;
     property <bool> pressed-down: touch.pressed && !root.disabled;
