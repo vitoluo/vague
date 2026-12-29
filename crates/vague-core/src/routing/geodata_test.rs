@@ -97,6 +97,19 @@ fn encode_geoip(code: &str, cidrs: &[(IpAddr, u32)], inverse: bool) -> Vec<u8> {
     buf
 }
 
+fn geosite_query(code: &str, attrs: &[(&str, bool)]) -> GeoSiteQuery {
+    GeoSiteQuery {
+        code: code.to_owned(),
+        attrs: attrs
+            .iter()
+            .map(|(name, negated)| GeoSiteAttrFilter {
+                name: (*name).to_owned(),
+                negated: *negated,
+            })
+            .collect(),
+    }
+}
+
 #[test]
 fn parses_geosite_on_demand_with_all_domain_types_and_attributes() {
     let dir = temp_dir("geosite");
@@ -124,22 +137,10 @@ fn parses_geosite_on_demand_with_all_domain_types_and_attributes() {
     fs::write(&geosite_path, list).unwrap();
 
     let mut store = GeoDataStore::new(geosite_path, geoip_path);
-    let q_all = GeoSiteQuery::new("google", Vec::new());
-    let q_cn = GeoSiteQuery::new(
-        "google",
-        vec![GeoSiteAttrFilter {
-            name: "cn".to_owned(),
-            negated: false,
-        }],
-    );
-    let q_not_ads = GeoSiteQuery::new(
-        "google",
-        vec![GeoSiteAttrFilter {
-            name: "ads".to_owned(),
-            negated: true,
-        }],
-    );
-    let q_missing = GeoSiteQuery::new("nonexistent", Vec::new());
+    let q_all = geosite_query("google", &[]);
+    let q_cn = geosite_query("google", &[("cn", false)]);
+    let q_not_ads = geosite_query("google", &[("ads", true)]);
+    let q_missing = geosite_query("nonexistent", &[]);
     store.ensure_geosites(&[
         q_all.clone(),
         q_cn.clone(),
@@ -228,7 +229,7 @@ fn handles_missing_and_corrupted_geodata_gracefully() {
     // geoip_path 故意不创建
 
     let mut store = GeoDataStore::new(geosite_path.clone(), geoip_path.clone());
-    let q = GeoSiteQuery::new("google", Vec::new());
+    let q = geosite_query("google", &[]);
     store.ensure_geosites(std::slice::from_ref(&q));
     store.ensure_geoips(&["cn".to_owned()]);
 
@@ -302,14 +303,8 @@ fn parses_local_sample_geodata_if_present() {
     }
 
     let mut store = GeoDataStore::new(geosite, geoip);
-    let q_google = GeoSiteQuery::new("google", Vec::new());
-    let q_google_cn = GeoSiteQuery::new(
-        "google",
-        vec![GeoSiteAttrFilter {
-            name: "cn".to_owned(),
-            negated: false,
-        }],
-    );
+    let q_google = geosite_query("google", &[]);
+    let q_google_cn = geosite_query("google", &[("cn", false)]);
     store.ensure_geosites(&[q_google.clone(), q_google_cn.clone()]);
     store.ensure_geoips(&["cn".to_owned(), "cloudflare".to_owned()]);
 
@@ -338,7 +333,7 @@ fn transactional_refresh_and_reload_preserve_previous_cache_on_corrupted_file() 
     fs::write(&geoip_path, &gip_v1).unwrap();
 
     let mut store = GeoDataStore::new(geosite_path.clone(), geoip_path.clone());
-    let q = GeoSiteQuery::new("google", Vec::new());
+    let q = geosite_query("google", &[]);
     store.ensure_geosites(std::slice::from_ref(&q));
     store.ensure_geoips(&["cn".to_owned()]);
     assert!(store.get_geosite(&q).matches("www.google.com"));
@@ -354,8 +349,8 @@ fn transactional_refresh_and_reload_preserve_previous_cache_on_corrupted_file() 
 
     assert!(!store.ensure_geosites(std::slice::from_ref(&q)));
     assert!(!store.ensure_geoips(&["cn".to_owned()]));
-    assert!(store.geosite_last_failed_fingerprint.is_some());
-    assert!(store.geoip_last_failed_fingerprint.is_some());
+    assert!(store.geosite.last_failed_fingerprint.is_some());
+    assert!(store.geoip.last_failed_fingerprint.is_some());
     assert!(store.get_geosite(&q).matches("www.google.com"));
     assert!(
         store
@@ -391,8 +386,8 @@ fn transactional_refresh_and_reload_preserve_previous_cache_on_corrupted_file() 
 
     assert!(store.ensure_geosites(std::slice::from_ref(&q)));
     assert!(store.ensure_geoips(&["cn".to_owned()]));
-    assert!(store.geosite_last_failed_fingerprint.is_none());
-    assert!(store.geoip_last_failed_fingerprint.is_none());
+    assert!(store.geosite.last_failed_fingerprint.is_none());
+    assert!(store.geoip.last_failed_fingerprint.is_none());
     assert!(store.get_geosite(&q).matches("www.youtube.com"));
     assert!(
         store
@@ -406,14 +401,104 @@ fn transactional_refresh_and_reload_preserve_previous_cache_on_corrupted_file() 
 #[test]
 fn empty_paths_skip_loading_without_failure_state() {
     let mut store = GeoDataStore::new(PathBuf::new(), PathBuf::new());
-    let q = GeoSiteQuery::new("cn", Vec::new());
+    let q = geosite_query("cn", &[]);
 
     assert!(!store.ensure_geosites(std::slice::from_ref(&q)));
     assert!(!store.ensure_geoips(&["cn".to_owned()]));
     assert!(!store.reload_geosites(std::slice::from_ref(&q)));
     assert!(!store.reload_geoips(&["cn".to_owned()]));
-    assert!(!store.geosite_load_failed);
-    assert!(!store.geoip_load_failed);
+    assert!(!store.geosite.load_failed);
+    assert!(!store.geoip.load_failed);
     assert!(store.get_geosite(&q).is_empty());
     assert!(store.get_geoip("cn").is_empty());
+}
+
+#[test]
+fn subset_ensure_on_fingerprint_change_preserves_other_cached_keys() {
+    let dir = temp_dir("subset_preserve");
+    let geosite_path = dir.join("geosite.dat");
+    let geoip_path = dir.join("geoip.dat");
+
+    let mut gs_v1 = Vec::new();
+    push_bytes(
+        &mut gs_v1,
+        1,
+        &encode_geosite("CN", vec![encode_domain(2, "cn-v1.example", &[])]),
+    );
+    push_bytes(
+        &mut gs_v1,
+        1,
+        &encode_geosite("GOOGLE", vec![encode_domain(2, "google-v1.example", &[])]),
+    );
+    fs::write(&geosite_path, &gs_v1).unwrap();
+
+    let mut gip_v1 = Vec::new();
+    push_bytes(
+        &mut gip_v1,
+        1,
+        &encode_geoip("CN", &[(IpAddr::V4(Ipv4Addr::new(1, 2, 4, 0)), 24)], false),
+    );
+    push_bytes(
+        &mut gip_v1,
+        1,
+        &encode_geoip("US", &[(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 0)), 24)], false),
+    );
+    fs::write(&geoip_path, &gip_v1).unwrap();
+
+    let mut store = GeoDataStore::new(geosite_path.clone(), geoip_path.clone());
+    let q_cn = geosite_query("cn", &[]);
+    let q_google = geosite_query("google", &[]);
+    store.ensure_geosites(&[q_cn.clone(), q_google.clone()]);
+    store.ensure_geoips(&["cn".to_owned(), "us".to_owned()]);
+
+    // 更新文件指纹后，仅以子集键调用 ensure_* 必须保留并重载其他调用方已缓存的键。
+    let mut gs_v2 = Vec::new();
+    push_bytes(
+        &mut gs_v2,
+        1,
+        &encode_geosite("CN", vec![encode_domain(2, "cn-v2-longer.example", &[])]),
+    );
+    push_bytes(
+        &mut gs_v2,
+        1,
+        &encode_geosite("GOOGLE", vec![encode_domain(2, "google-v2-longer.example", &[])]),
+    );
+    fs::write(&geosite_path, &gs_v2).unwrap();
+
+    let mut gip_v2 = Vec::new();
+    push_bytes(
+        &mut gip_v2,
+        1,
+        &encode_geoip(
+            "CN",
+            &[
+                (IpAddr::V4(Ipv4Addr::new(1, 2, 4, 0)), 24),
+                (IpAddr::V4(Ipv4Addr::new(114, 114, 114, 0)), 24),
+            ],
+            false,
+        ),
+    );
+    push_bytes(
+        &mut gip_v2,
+        1,
+        &encode_geoip("US", &[(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 0)), 24)], false),
+    );
+    fs::write(&geoip_path, &gip_v2).unwrap();
+
+    assert!(store.ensure_geosites(std::slice::from_ref(&q_google)));
+    assert!(store.ensure_geoips(&["us".to_owned()]));
+    assert!(store.get_geosite(&q_google).matches("google-v2-longer.example"));
+    assert!(store.get_geosite(&q_cn).matches("cn-v2-longer.example"));
+    assert!(
+        store
+            .get_geoip("us")
+            .matches(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)))
+    );
+    assert!(
+        store
+            .get_geoip("cn")
+            .matches(IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114)))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -1,5 +1,4 @@
 use super::{LOG_CHANNEL_CAPACITY, LOGS_PATH, MemoryUpdate, update_memory};
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 #[test]
@@ -105,9 +104,7 @@ fn stale_memory_update_cannot_replace_current_snapshot() {
         .unwrap();
     let snapshot = publish_test_core(20459);
     let generation = snapshot.core_generation();
-    super::STREAM_GENERATION.store(generation, Ordering::Release);
-    super::STREAM_CONFIG_VERSION.store(snapshot.config_version(), Ordering::Release);
-    super::STARTED.store(true, Ordering::Release);
+    super::stream_revision_tx().send_replace((generation, snapshot.config_version()));
     let current = MemoryUpdate {
         core_generation: generation,
         config_version: snapshot.config_version(),
@@ -136,7 +133,7 @@ fn config_revision_reset_joins_old_streams_and_restarts_with_new_revision() {
     let old_revision = (old.core_generation(), old.config_version());
     crate::runtime::block(super::start()).expect("启动旧修订数据流失败");
     assert_eq!(super::stream_revision(), old_revision);
-    assert!(crate::runtime::block(async { super::stream_tasks().lock().await.len() }) == 2);
+    assert!(crate::runtime::block(async { super::stream_lifecycle().lock().await.len() }) == 2);
     let old_memory = MemoryUpdate {
         core_generation: old_revision.0,
         config_version: old_revision.1,
@@ -157,12 +154,12 @@ fn config_revision_reset_joins_old_streams_and_restarts_with_new_revision() {
     assert!(super::latest_memory().unwrap().is_none());
     crate::runtime::block(super::reset_revision(old_revision));
     assert!(crate::runtime::block(async {
-        super::stream_tasks().lock().await.is_empty()
+        super::stream_lifecycle().lock().await.is_empty()
     }));
 
     crate::runtime::block(super::start()).expect("启动新修订数据流失败");
     assert_eq!(super::stream_revision(), new_revision);
-    assert!(crate::runtime::block(async { super::stream_tasks().lock().await.len() }) == 2);
+    assert!(crate::runtime::block(async { super::stream_lifecycle().lock().await.len() }) == 2);
     let new_memory = MemoryUpdate {
         core_generation: new_revision.0,
         config_version: new_revision.1,
@@ -234,10 +231,10 @@ fn cancelled_stream_reset_retains_join_handles_for_retry() {
         abort: controlled_task.abort_handle(),
     };
     crate::runtime::block(async {
-        super::stream_tasks().lock().await.push(controlled_task);
+        super::stream_lifecycle().lock().await.push(controlled_task);
     });
     let original_task_ids = crate::runtime::block(async {
-        super::stream_tasks()
+        super::stream_lifecycle()
             .lock()
             .await
             .iter()
@@ -261,7 +258,7 @@ fn cancelled_stream_reset_retains_join_handles_for_retry() {
     assert!(reset_result.is_err_and(|error| error.is_cancelled()));
     assert_eq!(
         crate::runtime::block(async {
-            super::stream_tasks()
+            super::stream_lifecycle()
                 .lock()
                 .await
                 .iter()
@@ -274,9 +271,8 @@ fn cancelled_stream_reset_retains_join_handles_for_retry() {
 
     crate::runtime::block(super::reset()).expect("重试reset未join原流任务");
     assert!(crate::runtime::block(async {
-        super::stream_tasks().lock().await.is_empty()
+        super::stream_lifecycle().lock().await.is_empty()
     }));
-    assert!(!super::STARTED.load(Ordering::Acquire));
-    assert_eq!(super::STREAM_GENERATION.load(Ordering::Acquire), 0);
+    assert_eq!(super::stream_revision(), super::STOPPED_REVISION);
     clear_test_core(snapshot.core_generation());
 }

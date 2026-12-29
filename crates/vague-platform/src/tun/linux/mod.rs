@@ -36,8 +36,6 @@ pub fn prepare(
 }
 
 pub fn create(intent: &Intent) -> Result<AsyncDevice, super::TunCreateError> {
-    ensure_elevated()?;
-    validate_intent(intent)?;
     match create_device(intent) {
         Ok(device) => Ok(device),
         Err(error)
@@ -68,17 +66,6 @@ pub fn identity(dev: &AsyncDevice) -> io::Result<Identity> {
     })
 }
 
-pub fn verify_identity(id: &Identity) -> io::Result<()> {
-    if id.if_index == 0 {
-        return Err(invalid_data("Linux TUN 接口索引无效"));
-    }
-    let name = interface_name(id.if_index)?;
-    if name != id.name {
-        return Err(invalid_data("Linux TUN 接口名称与记录的接口索引不一致"));
-    }
-    Ok(())
-}
-
 fn ensure_elevated() -> io::Result<()> {
     if crate::elevation::is_elevated() {
         Ok(())
@@ -103,13 +90,7 @@ fn validate_name(name: &str) -> io::Result<()> {
             "Linux TUN 名称包含非法字符",
         ));
     }
-    CString::new(name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Linux TUN 名称无效"))?;
     Ok(())
-}
-
-fn validate_intent(intent: &Intent) -> io::Result<()> {
-    validate_name(&intent.name)
 }
 
 pub fn route_interface_index(route: &Route) -> io::Result<u32> {
@@ -123,7 +104,7 @@ pub fn bind_socket_to_interface(
 ) -> io::Result<()> {
     // Linux 的 SO_BINDTODEVICE 接收接口名称，名称须来自当前接口索引。
     let name = CString::new(interface_name(index)?)?;
-    // socket 与 ifname 均由调用方/本模块持有，长度包含 C 字符串终止符。
+    // SAFETY: `socket` 为有效 fd，`name` 为 NUL 结尾有效 CString，传入长度含终止符。
     let result = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
@@ -139,19 +120,28 @@ pub fn bind_socket_to_interface(
     Ok(())
 }
 
+pub fn all_interface_addresses() -> io::Result<Vec<(IpAddr, u8)>> {
+    let mut addresses: Vec<(IpAddr, u8)> = read_all_interface_addresses()?
+        .into_iter()
+        .map(|(_, address, prefix)| (address, prefix))
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
+}
+
 pub fn non_session_addresses(id: &Identity) -> io::Result<Vec<(IpAddr, u8)>> {
     let addresses = read_all_interface_addresses()?
         .into_iter()
         .filter(|(name, _, _)| name != &id.name)
         .map(|(_, address, prefix)| (address, prefix))
         .collect();
-    verify_identity(id)?;
     Ok(addresses)
 }
 
 fn read_all_interface_addresses() -> io::Result<Vec<(String, IpAddr, u8)>> {
     let mut head = ptr::null_mut::<libc::ifaddrs>();
-    // getifaddrs 初始化 head；后续由 IfAddrsGuard 释放返回链表。
+    // SAFETY: `head` 为栈上可写指针，`getifaddrs` 成功后由 `IfAddrsGuard` 唯一释放。
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -159,18 +149,20 @@ fn read_all_interface_addresses() -> io::Result<Vec<(String, IpAddr, u8)>> {
     let mut addresses = Vec::new();
     let mut current = list.0;
     while !current.is_null() {
-        // current 沿 getifaddrs 链表移动，直至空指针。
+        // SAFETY: `current` 非空且指向 `list` 内存活的 `ifaddrs` 节点。
         let entry = unsafe { &*current };
         if !entry.ifa_name.is_null()
+            // SAFETY: `entry.ifa_addr` 为 `getifaddrs` 返回的有效 sockaddr 指针（或空）。
             && let Some(address) = unsafe { sockaddr_to_ip(entry.ifa_addr) }
         {
             let max_prefix = if address.is_ipv4() { 32 } else { 128 };
+            // SAFETY: `entry.ifa_netmask` 为 `getifaddrs` 返回的有效 sockaddr 指针（或空）。
             let prefix = match unsafe { sockaddr_to_ip(entry.ifa_netmask) } {
                 Some(mask) => prefix_length(mask)
                     .ok_or_else(|| invalid_data("Linux 接口子网掩码不是连续位掩码"))?,
                 None => max_prefix,
             };
-            // ifa_name 由 getifaddrs 提供并保证以 NUL 结尾。
+            // SAFETY: `entry.ifa_name` 已判非空且由 `getifaddrs` 保证以 NUL 结尾。
             let name = unsafe { CStr::from_ptr(entry.ifa_name) }
                 .to_string_lossy()
                 .into_owned();
@@ -185,17 +177,17 @@ unsafe fn sockaddr_to_ip(address: *const libc::sockaddr) -> Option<IpAddr> {
     if address.is_null() {
         return None;
     }
-    // getifaddrs 返回的指针可能未按 Rust sockaddr 对齐，先非对齐读取地址族。
+    // SAFETY: `address` 非空且由调用方保证指向有效 `sockaddr` 存储，采用非对齐读取兼容任意对齐。
     match unsafe { ptr::addr_of!((*address).sa_family).read_unaligned() as i32 } {
         libc::AF_INET => {
-            // 地址族已确认，完整结构体通过非对齐读取复制到局部变量。
+            // SAFETY: 地址族已确认为 `AF_INET`，以非对齐读取拷贝 `sockaddr_in`。
             let address = unsafe { address.cast::<libc::sockaddr_in>().read_unaligned() };
             Some(IpAddr::V4(Ipv4Addr::from(
                 address.sin_addr.s_addr.to_ne_bytes(),
             )))
         }
         libc::AF_INET6 => {
-            // 地址族已确认，完整结构体通过非对齐读取复制到局部变量。
+            // SAFETY: 地址族已确认为 `AF_INET6`，以非对齐读取拷贝 `sockaddr_in6`。
             let address = unsafe { address.cast::<libc::sockaddr_in6>().read_unaligned() };
             Some(IpAddr::V6(Ipv6Addr::from(address.sin6_addr.s6_addr)))
         }

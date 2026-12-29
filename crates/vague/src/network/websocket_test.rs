@@ -2,10 +2,21 @@ use super::{Error, build_request};
 
 #[test]
 fn websocket_diagnostics_hide_raw_url_and_secret_context() {
-    let error = Error::Request;
+    let invalid_url = "ws://user:pass-sentinel@127.0.0.1:bad port/logs?secret=api-secret-sentinel";
+    let url_error = build_request(invalid_url, None).expect_err("非法 URL 应失败");
+    let url_msg = url_error.to_string();
+    assert!(url_msg.contains("构造请求失败"));
+    assert!(url_msg.contains("ws://"));
+    assert!(!url_msg.contains("pass-sentinel"));
+    assert!(!url_msg.contains("api-secret-sentinel"));
+    assert!(!format!("{url_error:?}").contains("api-secret-sentinel"));
 
-    assert!(!error.to_string().contains("api-secret-sentinel"));
-    assert!(!format!("{error:?}").contains("api-secret-sentinel"));
+    let auth_error = build_request("ws://127.0.0.1:20000/logs", Some("Bearer bad\r\nsecret"))
+        .expect_err("非法 Authorization 头应失败");
+    let auth_msg = auth_error.to_string();
+    assert!(matches!(auth_error, Error::Request(_)));
+    assert!(auth_msg.contains("Authorization 请求头无效"));
+    assert!(!auth_msg.contains("bad\r\nsecret"));
 }
 
 #[test]

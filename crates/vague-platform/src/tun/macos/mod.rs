@@ -8,7 +8,7 @@ use std::ptr;
 use route_manager::Route;
 use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
 
-use crate::unix_tun::{IfAddrsGuard, interface_name, invalid_data, prefix_length};
+use crate::unix_tun::{IfAddrsGuard, invalid_data, prefix_length};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Intent;
@@ -30,7 +30,6 @@ pub fn prepare(
 }
 
 pub fn create(_intent: &Intent) -> Result<AsyncDevice, super::TunCreateError> {
-    ensure_elevated()?;
     DeviceBuilder::new()
         .layer(Layer::L3)
         .packet_information(false)
@@ -47,17 +46,17 @@ pub fn identity(dev: &AsyncDevice) -> io::Result<Identity> {
     })
 }
 
-pub fn verify_identity(id: &Identity) -> io::Result<()> {
-    let actual_name = interface_name(id.if_index)?;
-    if actual_name != id.name {
-        return Err(invalid_data("macOS utun 名称或接口索引与设备身份不匹配"));
-    }
-    Ok(())
+pub fn all_interface_addresses() -> io::Result<Vec<(IpAddr, u8)>> {
+    read_interface_addresses(None)
 }
 
 pub fn non_session_addresses(identity: &Identity) -> io::Result<Vec<(IpAddr, u8)>> {
+    read_interface_addresses(Some(identity))
+}
+
+fn read_interface_addresses(exclude: Option<&Identity>) -> io::Result<Vec<(IpAddr, u8)>> {
     let mut head = ptr::null_mut::<libc::ifaddrs>();
-    // getifaddrs 初始化 head；后续由 IfAddrsGuard 释放返回链表。
+    // SAFETY: `head` 为栈上可写指针，`getifaddrs` 成功后由 `IfAddrsGuard` 唯一释放。
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -65,12 +64,15 @@ pub fn non_session_addresses(identity: &Identity) -> io::Result<Vec<(IpAddr, u8)
     let mut addresses = Vec::new();
     let mut current = head.0;
     while !current.is_null() {
-        // current 沿 getifaddrs 链表移动，直至空指针。
+        // SAFETY: `current` 非空且指向 `head` 内有效的 `ifaddrs` 节点。
         let entry = unsafe { &*current };
-        if !entry.ifa_name.is_null() {
-            // ifa_name 由 getifaddrs 提供并保证以 NUL 结尾。
+        if let Some(identity) = exclude
+            && !entry.ifa_name.is_null()
+        {
+            // SAFETY: `entry.ifa_name` 已判非空且由 `getifaddrs` 保证以 NUL 结尾。
             let name = unsafe { CStr::from_ptr(entry.ifa_name) };
             if name.to_bytes() == identity.name.as_bytes() {
+                // SAFETY: `entry.ifa_name` 为有效的 NUL 结尾接口名 C 字符串。
                 let index = unsafe { libc::if_nametoindex(entry.ifa_name) };
                 if index == 0 {
                     return Err(io::Error::last_os_error());
@@ -85,12 +87,11 @@ pub fn non_session_addresses(identity: &Identity) -> io::Result<Vec<(IpAddr, u8)
             }
         }
 
+        // SAFETY: `entry.ifa_addr` 与 `entry.ifa_netmask` 为 `getifaddrs` 返回的有效 sockaddr 指针（或空）。
         if let Some(address) = unsafe { sockaddr_to_ip(entry.ifa_addr) }
+            // SAFETY: 同上，`entry.ifa_netmask` 为 `getifaddrs` 返回的有效 sockaddr 指针（或空）。
             && let Some(mask) = unsafe { sockaddr_to_ip(entry.ifa_netmask) }
         {
-            if address.is_ipv4() != mask.is_ipv4() {
-                return Err(invalid_data("macOS 接口地址与子网掩码地址族不匹配"));
-            }
             let prefix = prefix_length(mask)
                 .ok_or_else(|| invalid_data("macOS 接口子网掩码不是连续位掩码"))?;
             addresses.push((address, prefix));
@@ -99,7 +100,6 @@ pub fn non_session_addresses(identity: &Identity) -> io::Result<Vec<(IpAddr, u8)
     }
 
     drop(head);
-    verify_identity(identity)?;
     addresses.sort_unstable();
     addresses.dedup();
     Ok(addresses)
@@ -131,7 +131,7 @@ pub fn bind_socket_to_interface(
     } else {
         (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
     };
-    // socket 与接口索引均由调用方提供，选项长度精确等于 u32。
+    // SAFETY: `socket` 为有效 fd，`&index` 指向 4 字节可读 `u32` 且与 `size_of::<u32>()` 匹配。
     let result = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
@@ -151,11 +151,12 @@ unsafe fn sockaddr_to_ip(address: *const libc::sockaddr) -> Option<IpAddr> {
     if address.is_null() {
         return None;
     }
-    // 指针来自 getifaddrs 且非空；读取 sa_len 和 sa_family 用于校验结构布局。
+    // SAFETY: `address` 非空且由调用方保证指向有效 `sockaddr` 存储，先读 `sa_len` 校验长度。
     let length = usize::from(unsafe { (*address).sa_len });
     if length < 2 {
         return None;
     }
+    // SAFETY: 已校验 `length >= 2`，`sa_family` 位于结构体前 2 字节内。
     match unsafe { (*address).sa_family as i32 } {
         libc::AF_INET => {
             let required =
@@ -163,15 +164,15 @@ unsafe fn sockaddr_to_ip(address: *const libc::sockaddr) -> Option<IpAddr> {
             if length < required {
                 return None;
             }
-            // `sockaddr_in` 的字段均允许全零表示，可安全初始化后再复制校验过的地址数据。
+            // SAFETY: `libc::sockaddr_in` 为纯 C POD 结构体，全零初始化有效。
             let mut parsed: libc::sockaddr_in = unsafe { zeroed() };
-            // 复制长度已限制为源地址声明长度和目标结构体大小的较小值。
+            // SAFETY: 复制长度已钳制在 `length` 与 `size_of::<libc::sockaddr_in>()` 的较小值。
             unsafe {
                 ptr::copy_nonoverlapping(
                     address.cast::<u8>(),
                     (&mut parsed as *mut libc::sockaddr_in).cast::<u8>(),
                     length.min(size_of::<libc::sockaddr_in>()),
-                )
+                );
             };
             Some(IpAddr::V4(Ipv4Addr::from(
                 parsed.sin_addr.s_addr.to_ne_bytes(),
@@ -183,15 +184,15 @@ unsafe fn sockaddr_to_ip(address: *const libc::sockaddr) -> Option<IpAddr> {
             if length < required {
                 return None;
             }
-            // `sockaddr_in6` 的字段均允许全零表示，可安全初始化后再复制校验过的地址数据。
+            // SAFETY: `libc::sockaddr_in6` 为纯 C POD 结构体，全零初始化有效。
             let mut parsed: libc::sockaddr_in6 = unsafe { zeroed() };
-            // 复制长度已限制为源地址声明长度和目标结构体大小的较小值。
+            // SAFETY: 复制长度已钳制在 `length` 与 `size_of::<libc::sockaddr_in6>()` 的较小值。
             unsafe {
                 ptr::copy_nonoverlapping(
                     address.cast::<u8>(),
                     (&mut parsed as *mut libc::sockaddr_in6).cast::<u8>(),
                     length.min(size_of::<libc::sockaddr_in6>()),
-                )
+                );
             };
             Some(IpAddr::V6(Ipv6Addr::from(parsed.sin6_addr.s6_addr)))
         }

@@ -13,7 +13,9 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, GetIfEntry2,
     IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_UNICAST_ADDRESS_LH, MIB_IF_ROW2,
 };
-use windows_sys::Win32::NetworkManagement::Ndis::{NET_IF_ADMIN_STATUS_UP, NET_LUID_LH};
+use windows_sys::Win32::NetworkManagement::Ndis::{
+    IfOperStatusUp, NET_IF_ADMIN_STATUS_UP, NET_LUID_LH,
+};
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
     SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ERROR, WSAGetLastError, setsockopt,
@@ -42,6 +44,7 @@ struct AdapterInfo {
     guid: u128,
     luid: u64,
     if_index: u32,
+    oper_up: bool,
     name: String,
     addresses: Vec<(IpAddr, u8)>,
 }
@@ -70,8 +73,6 @@ pub fn prepare(
 }
 
 pub fn create(intent: &Intent) -> Result<AsyncDevice, super::TunCreateError> {
-    ensure_elevated()?;
-    validate_intent(intent)?;
     match create_wintun_device(intent) {
         Ok(device) => Ok(device),
         Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {
@@ -105,10 +106,10 @@ fn create_wintun_device(intent: &Intent) -> io::Result<AsyncDevice> {
 
 pub fn identity(dev: &AsyncDevice) -> io::Result<Identity> {
     let luid = dev.if_luid()?;
-    // tun-rs 返回有效 NET_LUID 联合体；读取其数值成员用于身份快照。
+    // SAFETY: `tun-rs` 返回有效 `NET_LUID_LH` 联合体，读取其 `Value` 成员以快照 64 位数值。
     let luid_value = unsafe { luid.Value };
     let if_index = dev.if_index()?;
-    let guid = luid_to_guid(&luid)?;
+    let guid = luid_to_guid(luid)?;
     Ok(Identity {
         guid,
         luid: luid_value,
@@ -116,23 +117,18 @@ pub fn identity(dev: &AsyncDevice) -> io::Result<Identity> {
     })
 }
 
-pub fn verify_identity(id: &Identity) -> io::Result<()> {
-    let mut row = MIB_IF_ROW2::default();
-    row.InterfaceLuid.Value = id.luid;
-    // row 已设置待验证的 LUID，Windows API 同步填充其余接口身份字段。
-    let status = unsafe { GetIfEntry2(&mut row) };
-    if status != ERROR_SUCCESS {
-        let os_error = io::Error::from_raw_os_error(status as i32);
-        return Err(io::Error::new(
-            os_error.kind(),
-            format!("读取 Windows TUN 网络接口状态失败：{os_error}"),
-        ));
+pub fn all_interface_addresses() -> io::Result<Vec<(IpAddr, u8)>> {
+    let adapters = read_adapters()?;
+    let mut addresses = Vec::new();
+    for adapter in adapters {
+        if !adapter.oper_up {
+            continue;
+        }
+        collect_validated_addresses(&adapter.addresses, &mut addresses)?;
     }
-    let guid = luid_to_guid(&row.InterfaceLuid)?;
-    if guid != id.guid || row.InterfaceIndex != id.if_index {
-        return Err(invalid_data("Windows TUN GUID、LUID 或索引已变化"));
-    }
-    Ok(())
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
 }
 
 pub fn non_session_addresses(id: &Identity) -> io::Result<Vec<(IpAddr, u8)>> {
@@ -140,17 +136,31 @@ pub fn non_session_addresses(id: &Identity) -> io::Result<Vec<(IpAddr, u8)>> {
     non_session_addresses_from_adapters(&adapters, id)
 }
 
+fn collect_validated_addresses(
+    source: &[(IpAddr, u8)],
+    target: &mut Vec<(IpAddr, u8)>,
+) -> io::Result<()> {
+    for &(address, prefix) in source {
+        let max_prefix = match address {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return Err(invalid_data("Windows 网络接口地址前缀长度超出范围"));
+        }
+        target.push((address, prefix));
+    }
+    Ok(())
+}
+
 fn non_session_addresses_from_adapters(
     adapters: &[AdapterInfo],
     id: &Identity,
 ) -> io::Result<Vec<(IpAddr, u8)>> {
-    let mut session_matches = adapters.iter().filter(|adapter| adapter.luid == id.luid);
-    let session = session_matches
-        .next()
+    let session = adapters
+        .iter()
+        .find(|adapter| adapter.luid == id.luid)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Windows TUN 网络接口已消失"))?;
-    if session_matches.next().is_some() {
-        return Err(invalid_data("Windows LUID 对应多个网络适配器"));
-    }
     if session.guid != id.guid || session.if_index != id.if_index {
         return Err(invalid_data("Windows TUN GUID、LUID 或索引已变化"));
     }
@@ -160,16 +170,7 @@ fn non_session_addresses_from_adapters(
         if adapter.luid == id.luid {
             continue;
         }
-        for &(address, prefix) in &adapter.addresses {
-            let max_prefix = match address {
-                IpAddr::V4(_) => 32,
-                IpAddr::V6(_) => 128,
-            };
-            if prefix > max_prefix {
-                return Err(invalid_data("Windows 网络接口地址前缀长度超出范围"));
-            }
-            addresses.push((address, prefix));
-        }
+        collect_validated_addresses(&adapter.addresses, &mut addresses)?;
     }
     addresses.sort_unstable();
     addresses.dedup();
@@ -190,22 +191,12 @@ pub fn route_interface_index(route: &Route) -> io::Result<u32> {
     if let Some(luid) = route_luid {
         row.InterfaceLuid.Value = luid;
     }
-    // row 仅包含来自 route 的候选标识，API 用当前接口状态填充并核验。
+    // SAFETY: `row` 仅含来自 `route` 的候选标识，指向栈上独占可写结构体。
     let status = unsafe { GetIfEntry2(&mut row) };
     if status != ERROR_SUCCESS {
         return Err(win32_error(status, "读取 Windows 路由接口状态失败"));
     }
 
-    // GetIfEntry2 已成功返回并填充此联合体。
-    let actual_luid = unsafe { row.InterfaceLuid.Value };
-    if route_index.is_some_and(|index| row.InterfaceIndex != index)
-        || route_luid.is_some_and(|luid| actual_luid != luid)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "Windows 路由接口 LUID 或索引已变化",
-        ));
-    }
     if row.AdminStatus != NET_IF_ADMIN_STATUS_UP {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,
@@ -221,7 +212,7 @@ pub fn bind_socket_to_interface(
     is_ipv4: bool,
 ) -> io::Result<()> {
     let (level, option, value) = interface_binding_option(index, is_ipv4);
-    // socket、索引和选项长度均已按 Windows API 的接口族约定准备好。
+    // SAFETY: `socket` 为存活有效套接字，`&value` 指向 4 字节可读 `u32` 且与 `size_of::<u32>()` 匹配。
     let result = unsafe {
         setsockopt(
             socket.as_raw_socket() as _,
@@ -232,7 +223,7 @@ pub fn bind_socket_to_interface(
         )
     };
     if result == SOCKET_ERROR {
-        // 紧接 SOCKET_ERROR 读取当前线程的 Winsock 错误码。
+        // SAFETY: 紧随 `SOCKET_ERROR` 读取当前线程的 Winsock 错误码。
         return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
     }
     Ok(())
@@ -273,10 +264,6 @@ fn validate_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_intent(intent: &Intent) -> io::Result<()> {
-    validate_name(&intent.name)
-}
-
 fn find_named_adapter(name: &str) -> io::Result<Option<AdapterInfo>> {
     let mut matches = read_adapters()?
         .into_iter()
@@ -294,7 +281,7 @@ fn read_adapters() -> io::Result<Vec<AdapterInfo>> {
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_DNS_SERVER;
     let mut required = 0u32;
-    // 首次调用仅查询所需缓冲区长度，传入空适配器缓冲区。
+    // SAFETY: 首次调用传入空缓冲区与可写 `required` 长度，仅用于查询所需字节数。
     let first =
         unsafe { GetAdaptersAddresses(AF_UNSPEC as u32, flags, null(), null_mut(), &mut required) };
     if first == ERROR_NO_DATA {
@@ -315,7 +302,7 @@ fn read_adapters() -> io::Result<Vec<AdapterInfo>> {
             .and_then(|value| u32::try_from(value).ok())
             .ok_or_else(|| invalid_data("Windows 网络适配器数据长度超出范围"))?;
         let mut available = buffer_bytes;
-        // buffer 按查询长度分配并满足 u64 对齐，API 在其范围内写入适配器链表。
+        // SAFETY: `buffer` 按 `u64` 对齐且字节容量等于 `available`，API 仅在该缓冲区内写入适配器链表。
         let result = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC as u32,
@@ -339,18 +326,20 @@ fn read_adapters() -> io::Result<Vec<AdapterInfo>> {
         let mut adapters = Vec::new();
         let mut current = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         while !current.is_null() {
-            // current 沿 API 返回的适配器链表移动，直至空指针。
+            // SAFETY: `current` 非空且指向 API 填充进 `buffer` 的有效适配器链表节点。
             let adapter = unsafe { &*current };
+            // SAFETY: `adapter.Luid` 由 API 完整写入，读取其 64 位数值视图。
             let luid_value = unsafe { adapter.Luid.Value };
-            let guid = luid_to_guid(&adapter.Luid)?;
+            let guid = luid_to_guid(adapter.Luid)?;
+            // SAFETY: `adapter.Anonymous1.Anonymous.IfIndex` 为 API 写入的接口索引联合体字段。
             let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
-            let mut addresses = read_unicast_addresses(adapter.FirstUnicastAddress);
-            addresses.sort_unstable();
-            addresses.dedup();
+            let addresses = read_unicast_addresses(adapter.FirstUnicastAddress);
             adapters.push(AdapterInfo {
                 guid,
                 luid: luid_value,
                 if_index,
+                oper_up: adapter.OperStatus == IfOperStatusUp,
+                // SAFETY: `adapter.FriendlyName` 指向 `buffer` 内由 API 写入的 NUL 终止 UTF-16 字符串（或空）。
                 name: unsafe { wide_ptr_to_string(adapter.FriendlyName) },
                 addresses,
             });
@@ -367,8 +356,9 @@ fn read_adapters() -> io::Result<Vec<AdapterInfo>> {
 fn read_unicast_addresses(mut current: *mut IP_ADAPTER_UNICAST_ADDRESS_LH) -> Vec<(IpAddr, u8)> {
     let mut addresses = Vec::new();
     while !current.is_null() {
-        // current 沿适配器的单播地址链表移动，直至空指针。
+        // SAFETY: `current` 非空且指向 `buffer` 内有效的单播地址链表节点。
         let entry = unsafe { &*current };
+        // SAFETY: `entry.Address.lpSockaddr` 为 API 写入的有效 sockaddr 指针（或空）。
         if let Some(address) = unsafe { sockaddr_to_ip(entry.Address.lpSockaddr) } {
             addresses.push((address, entry.OnLinkPrefixLength));
         }
@@ -381,19 +371,19 @@ unsafe fn sockaddr_to_ip(address: *const SOCKADDR) -> Option<IpAddr> {
     if address.is_null() {
         return None;
     }
-    // Windows API 返回的地址可能未按 Rust sockaddr 对齐，先非对齐读取地址族。
+    // SAFETY: `address` 非空且调用方保证其指向有效 `SOCKADDR` 存储，使用非对齐读取兼容任意对齐。
     match unsafe { std::ptr::addr_of!((*address).sa_family).read_unaligned() } {
         AF_INET => {
-            // 地址族已确认，完整结构体通过非对齐读取复制到局部变量。
+            // SAFETY: 地址族已确认为 `AF_INET`，以非对齐读取拷贝 `SOCKADDR_IN`。
             let address = unsafe { address.cast::<SOCKADDR_IN>().read_unaligned() };
-            // 地址族已确认，联合体字段取自有效的 IPv4 sockaddr。
+            // SAFETY: 已按 `AF_INET` 解包，联合体 `S_un.S_addr` 字段有效。
             let octets = unsafe { address.sin_addr.S_un.S_addr.to_ne_bytes() };
             Some(IpAddr::V4(Ipv4Addr::from(octets)))
         }
         AF_INET6 => {
-            // 地址族已确认，完整结构体通过非对齐读取复制到局部变量。
+            // SAFETY: 地址族已确认为 `AF_INET6`，以非对齐读取拷贝 `SOCKADDR_IN6`。
             let address = unsafe { address.cast::<SOCKADDR_IN6>().read_unaligned() };
-            // 地址族已确认，联合体字段取自有效的 IPv6 sockaddr。
+            // SAFETY: 已按 `AF_INET6` 解包，联合体 `u.Byte` 覆盖完整 16 字节 IPv6 地址。
             Some(IpAddr::V6(Ipv6Addr::from(unsafe {
                 address.sin6_addr.u.Byte
             })))
@@ -407,18 +397,18 @@ unsafe fn wide_ptr_to_string(value: *const u16) -> String {
         return String::new();
     }
     let mut length = 0usize;
-    // FriendlyName 指针由适配器枚举 API 提供，最多读取 4096 个 UTF-16 单元。
+    // SAFETY: `value` 非空且由调用方保证在遇到 NUL 或 4096 单元前可读。
     while length < 4096 && unsafe { *value.add(length) } != 0 {
         length += 1;
     }
-    // 已扫描到 NUL 或达到读取上限，构造长度受限的 UTF-16 切片。
+    // SAFETY: 已确认 `value` 起连续 `length` 个 `u16` 单元可读。
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(value, length) })
 }
 
-fn luid_to_guid(luid: &NET_LUID_LH) -> io::Result<u128> {
+fn luid_to_guid(luid: NET_LUID_LH) -> io::Result<u128> {
     let mut guid = GUID::default();
-    // luid 引用有效的 Windows 接口标识，guid 指向可写输出结构体。
-    let result = unsafe { ConvertInterfaceLuidToGuid(luid, &mut guid) };
+    // SAFETY: `luid` 为有效栈上接口标识，`guid` 为独占可写输出结构体。
+    let result = unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) };
     if result != ERROR_SUCCESS {
         return Err(win32_error(result, "Windows LUID 转 GUID 失败"));
     }
@@ -437,10 +427,8 @@ fn invalid_data(message: &str) -> io::Error {
 }
 
 fn win32_error(code: u32, message: &str) -> io::Error {
-    io::Error::other(format!(
-        "{message}：{}",
-        io::Error::from_raw_os_error(code as i32)
-    ))
+    let os_error = io::Error::from_raw_os_error(code as i32);
+    io::Error::new(os_error.kind(), format!("{message}：{os_error}"))
 }
 
 #[cfg(test)]

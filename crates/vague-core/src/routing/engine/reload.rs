@@ -1,20 +1,23 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     sync::Arc,
 };
 
 use anyhow::{Result, anyhow};
 
 use super::compile::{
-    build_batch_ruleset_routing, collect_all_geodata_refs, compile_from_config,
-    load_and_parse_rule_yaml, rebind_rules_with, recompile_geodata_affected,
+    build_batch_ruleset_routing, collect_all_geodata_refs, load_and_parse_rule_yaml,
+    prepare_rule_config, rebind_rules_with, recompile_geodata_affected,
 };
 use super::{CachedRuleSet, CompiledRouting, RoutingEngine};
+use crate::dns::split::DnsSplitState;
+use crate::probe::skip::{SkipMatcher, collect_skip_geodata_refs};
 use crate::routing::{
     geodata::{GeoDataStore, GeoSiteQuery},
     matcher::rebind_geodata_in_expr,
-    ruleset::{CompiledRuleSet, ParsedRuleSet, read_local_ruleset},
+    ruleset::{
+        CompiledRuleSet, ParsedRuleSet, collect_ruleset_refs, compile_ruleset, read_local_ruleset,
+    },
 };
 
 struct LoadedRulesetBatch {
@@ -26,22 +29,62 @@ struct LoadedRulesetBatch {
 
 impl RoutingEngine {
     pub(super) fn reload_all_locked(&self) -> Result<bool> {
+        self.reload_all_core_locked(None, |_, _| {})
+    }
+
+    pub(super) fn reload_all_with_consumers_locked(
+        &self,
+        skip_list: &[String],
+        dns_cfg: &vague_rule::proxy_config::DnsConfig,
+        on_commit: impl FnOnce(Option<SkipMatcher>, Option<DnsSplitState>),
+    ) -> Result<bool> {
+        self.reload_all_core_locked(Some((skip_list, dns_cfg)), on_commit)
+    }
+
+    fn reload_all_core_locked(
+        &self,
+        consumers: Option<(&[String], &vague_rule::proxy_config::DnsConfig)>,
+        on_commit: impl FnOnce(Option<SkipMatcher>, Option<DnsSplitState>),
+    ) -> Result<bool> {
         let Some(parsed_config) = load_and_parse_rule_yaml(&self.inner.paths.rule_yaml)? else {
             return Err(anyhow!(
                 "规则文件不存在：{}",
                 self.inner.paths.rule_yaml.display()
             ));
         };
-        let compiled = {
+        let prepared = prepare_rule_config(&self.inner.paths.ruleset_dir, parsed_config);
+        let (compiled, skip_matcher, dns_split) = {
             let mut geodata = self
                 .inner
                 .geodata
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            geodata.invalidate();
-            compile_from_config(&self.inner.paths.ruleset_dir, parsed_config, &mut geodata)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // 直调 reload(All) 未传入活跃消费者列表，须合并既有缓存键避免误清探测/DNS 共享缓存；
+            // 传入 consumers 时以活跃规则 ∪ skip_list ∪ dns_cfg 作为精确键集。
+            let (mut all_geosites, mut all_geoips) = if consumers.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                (geodata.cached_geosite_queries(), geodata.cached_geoip_codes())
+            };
+            prepared.extend_geodata_refs(&mut all_geosites, &mut all_geoips);
+            if let Some((skip_list, dns_cfg)) = consumers {
+                extend_consumer_geodata_refs(skip_list, dns_cfg, &mut all_geosites, &mut all_geoips);
+            }
+            let _ = refresh_geodata(&mut geodata, &all_geosites, &all_geoips, true);
+            let compiled = prepared.compile_with_geodata(&geodata);
+            let (skip_matcher, dns_split) = match consumers {
+                Some((skip_list, dns_cfg)) => (
+                    Some(SkipMatcher::compile_entries_with_geodata(skip_list, &geodata)),
+                    compile_dns_split_or_warn(dns_cfg, &geodata),
+                ),
+                None => (None, None),
+            };
+            (compiled, skip_matcher, dns_split)
         };
         self.inner.routing.store(Arc::new(compiled));
+        if consumers.is_some() {
+            on_commit(skip_matcher, dns_split);
+        }
         Ok(true)
     }
 
@@ -53,9 +96,7 @@ impl RoutingEngine {
         let current = self.inner.routing.load_full();
         let batch = self.load_ruleset_batch(&current, unique_names)?;
         if !batch.any_uses_geodata {
-            let empty_geodata = GeoDataStore::new(PathBuf::new(), PathBuf::new());
-            let (updated_cached, updated_compiled) =
-                compile_batch_maps(batch.items, &empty_geodata, false);
+            let (updated_cached, updated_compiled) = compile_batch_maps(batch.items, None, false);
             let next = build_batch_ruleset_routing(&current, updated_cached, &updated_compiled);
             self.inner.routing.store(Arc::new(next));
             return Ok(true);
@@ -77,7 +118,7 @@ impl RoutingEngine {
                 return Err(anyhow!("未找到规则集：{name}"));
             };
             let parsed_set = read_local_ruleset(&self.inner.paths.ruleset_dir, provider)?;
-            parsed_set.collect_refs(&mut geosites, &mut geoips);
+            collect_ruleset_refs(&parsed_set, &mut geosites, &mut geoips);
             any_uses_geodata |= parsed_set.uses_geodata();
             items.push((name, parsed_set));
         }
@@ -99,11 +140,12 @@ impl RoutingEngine {
             .inner
             .geodata
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let gs_inv = !batch.geosites.is_empty() && geodata.ensure_geosites(&batch.geosites);
         let gi_inv = !batch.geoips.is_empty() && geodata.ensure_geoips(&batch.geoips);
         if !gs_inv && !gi_inv {
-            let (updated_cached, updated_compiled) = compile_batch_maps(batch.items, &geodata, true);
+            let (updated_cached, updated_compiled) =
+                compile_batch_maps(batch.items, Some(&geodata), true);
             drop(geodata);
             let next = build_batch_ruleset_routing(current, updated_cached, &updated_compiled);
             self.inner.routing.store(Arc::new(next));
@@ -119,20 +161,13 @@ impl RoutingEngine {
         let current = self.inner.routing.load_full();
         let (all_geosites, all_geoips) = collect_all_geodata_refs(&current, None);
         if all_geosites.is_empty() && all_geoips.is_empty() {
-            if force {
-                self.inner
-                    .geodata
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .invalidate();
-            }
             return false;
         }
         let mut geodata = self
             .inner
             .geodata
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (gs_changed, gi_changed) = refresh_geodata(&mut geodata, &all_geosites, &all_geoips, force);
         if !gs_changed && !gi_changed {
             return false;
@@ -141,6 +176,64 @@ impl RoutingEngine {
         drop(geodata);
         self.inner.routing.store(Arc::new(next));
         true
+    }
+
+    pub(super) fn reload_geodata_with_consumers_locked(
+        &self,
+        force: bool,
+        skip_list: &[String],
+        dns_cfg: &vague_rule::proxy_config::DnsConfig,
+        on_commit: impl FnOnce(Option<SkipMatcher>, Option<DnsSplitState>),
+    ) -> bool {
+        let current = self.inner.routing.load_full();
+        let (mut all_geosites, mut all_geoips) = collect_all_geodata_refs(&current, None);
+        extend_consumer_geodata_refs(skip_list, dns_cfg, &mut all_geosites, &mut all_geoips);
+        if all_geosites.is_empty() && all_geoips.is_empty() {
+            return false;
+        }
+        let mut geodata = self
+            .inner
+            .geodata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (gs_changed, gi_changed) =
+            refresh_geodata(&mut geodata, &all_geosites, &all_geoips, force);
+        if !gs_changed && !gi_changed {
+            return false;
+        }
+        let next = recompile_geodata_affected(&current, &geodata, gs_changed, gi_changed);
+        let skip_matcher = SkipMatcher::compile_entries_with_geodata(skip_list, &geodata);
+        let dns_split = compile_dns_split_or_warn(dns_cfg, &geodata);
+        drop(geodata);
+        self.inner.routing.store(Arc::new(next));
+        on_commit(Some(skip_matcher), dns_split);
+        true
+    }
+}
+
+fn extend_consumer_geodata_refs(
+    skip_list: &[String],
+    dns_cfg: &vague_rule::proxy_config::DnsConfig,
+    geosites: &mut Vec<GeoSiteQuery>,
+    geoips: &mut Vec<String>,
+) {
+    collect_skip_geodata_refs(skip_list, geosites, geoips);
+    geosites.extend(DnsSplitState::collect_geosite_queries(dns_cfg));
+    geoips.push("cn".to_owned());
+}
+
+fn compile_dns_split_or_warn(
+    dns_cfg: &vague_rule::proxy_config::DnsConfig,
+    geodata: &GeoDataStore,
+) -> Option<DnsSplitState> {
+    match DnsSplitState::from_config_with_geodata(dns_cfg, geodata) {
+        Ok(state) => Some(state),
+        Err(error) => {
+            crate::log::warning(format_args!(
+                "GeoData 重载后重编 DNS 分流状态失败，保留旧状态：{error}"
+            ));
+            None
+        }
     }
 }
 
@@ -157,7 +250,7 @@ fn dedup_names(names: Vec<String>) -> (HashSet<String>, Vec<String>) {
 
 fn compile_batch_maps(
     items: Vec<(String, ParsedRuleSet)>,
-    geodata: &GeoDataStore,
+    geodata: Option<&GeoDataStore>,
     track_geodata_dep: bool,
 ) -> (
     HashMap<String, Arc<CachedRuleSet>>,
@@ -166,7 +259,7 @@ fn compile_batch_maps(
     let mut updated_cached = HashMap::with_capacity(items.len());
     let mut updated_compiled = HashMap::with_capacity(items.len());
     for (name, parsed_set) in items {
-        let compiled = Arc::new(parsed_set.compile(geodata));
+        let compiled = Arc::new(compile_ruleset(&parsed_set, geodata));
         let geodata_dependent_parsed =
             (track_geodata_dep && parsed_set.uses_geodata()).then(|| Arc::new(parsed_set));
         updated_compiled.insert(name.clone(), Arc::clone(&compiled));
@@ -197,7 +290,8 @@ fn rebuild_with_reloaded_geodata(
     let gs_changed = gs_inv || gs_reloaded;
     let gi_changed = gi_inv || gi_reloaded;
     let mut rulesets = recompile_existing_other_rulesets(current, seen, geodata);
-    let (updated_cached, mut updated_rulesets) = compile_batch_maps(batch.items, geodata, true);
+    let (updated_cached, mut updated_rulesets) =
+        compile_batch_maps(batch.items, Some(geodata), true);
     for (rs_name, cached) in &rulesets {
         if !seen.contains(rs_name) && cached.geodata_dependent_parsed.is_some() {
             updated_rulesets.insert(rs_name.clone(), Arc::clone(&cached.compiled));
@@ -205,7 +299,7 @@ fn rebuild_with_reloaded_geodata(
     }
     rulesets.extend(updated_cached);
     let (compiled_rules, snapshot) = rebind_rules_with(&current.compiled_rules, |expr| {
-        rebind_geodata_in_expr(expr, geodata, gs_changed, gi_changed, &updated_rulesets)
+        rebind_geodata_in_expr(expr, Some(geodata), gs_changed, gi_changed, &updated_rulesets)
     });
     CompiledRouting {
         parsed_config: Arc::clone(&current.parsed_config),
@@ -229,7 +323,7 @@ fn recompile_existing_other_rulesets(
         }
         let next = if let Some(parsed) = cached.geodata_dependent_parsed.as_ref() {
             Arc::new(CachedRuleSet {
-                compiled: Arc::new(parsed.compile(geodata)),
+                compiled: Arc::new(compile_ruleset(parsed, Some(geodata))),
                 geodata_dependent_parsed: Some(Arc::clone(parsed)),
             })
         } else {

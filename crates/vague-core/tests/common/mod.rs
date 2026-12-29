@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, reason = "集成测试公共辅助模块由多个测试 crate 按需引用其中子集")]
 
 use std::sync::OnceLock;
 

@@ -58,7 +58,7 @@ async fn verify_internal_direct(pipeline: &CorePipeline) {
     assert_eq!(snap.connections[0].outbound, "DIRECT");
     assert_eq!(snap.connections[0].upload_bytes, 6);
     assert_eq!(snap.connections[0].download_bytes, 6);
-    stream.close_now().await.unwrap();
+    stream.close_now().unwrap();
 }
 
 async fn verify_internal_proxy_and_reject(pipeline: &CorePipeline, ss_task: JoinHandle<()>) {
@@ -85,7 +85,7 @@ async fn verify_internal_proxy_and_reject(pipeline: &CorePipeline, ss_task: Join
     let mut eof = [0_u8; 4];
     assert!(proxy.read(&mut eof).await.is_err());
     ss_task.await.unwrap();
-    proxy.close_now().await.unwrap();
+    proxy.close_now().unwrap();
 
     for (host, expected_err) in [
         ("reject.internal.test", true),
@@ -237,7 +237,7 @@ async fn connect_managed_tcp_emits_probe_only_on_eligible_direct_failure() {
     assert!(pipeline.connect_managed_tcp(&rule_direct, OutboundTarget::domain("Fail.EXAMPLE.", closed_addr.port()).unwrap(), Some(IpFamily::V4), meta.clone(), Instant::now() + Duration::from_secs(3), &mut cancel_rx).await.is_err());
     let event = rx.try_recv().unwrap();
     assert_eq!(event.target, ProbeTarget::Domain("fail.example".to_owned()));
-    assert_eq!(event.connection_id, None);
+    assert_eq!(event.inbound, crate::routing::InboundKind::Tun);
 
     let mode_direct = RouteDecision { source: MatchSource::Mode, ..rule_direct };
     assert!(pipeline.connect_managed_tcp(&mode_direct, OutboundTarget::Ip(closed_addr), Some(IpFamily::V4), meta, Instant::now() + Duration::from_secs(3), &mut cancel_rx).await.is_err());
@@ -251,7 +251,15 @@ async fn connect_managed_tcp_skips_targets_in_skip_list_and_auto_skip() {
     let dir = temp_data_dir("probe_tcp_skip");
     let paths = RoutingPaths::from_data_dir(&dir);
     fs::write(&paths.probe_config_yaml, "enabled: true\nprobe_proxy: ProxyA\nconnect_timeout_seconds: 2\nlow_speed:\n  enabled: true\n  window_seconds: 3\n  direct_kb_per_second: 50\n  proxy_kb_per_second: 500\nskip_list:\n  - 'DOMAIN-SUFFIX,manual-skip.example'\n").unwrap();
-    fs::write(&paths.skip_probe_auto_yaml, "targets:\n  - auto-skip.example\n").unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    fs::write(
+        &paths.skip_probe_auto_yaml,
+        format!("targets:\n  - target: auto-skip.example\n    skipped_at: {now}\n"),
+    )
+    .unwrap();
 
     let pipeline = CorePipeline::new(paths, RoutingMode::Rule);
     let mut rx = pipeline.probe().subscribe();

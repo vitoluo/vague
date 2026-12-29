@@ -49,7 +49,7 @@ impl TempProbeRouteTable {
         let _guard = self
             .write_lock
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = self.snapshot.load();
         if current.probe_group == normalized {
             return false;
@@ -73,13 +73,13 @@ impl TempProbeRouteTable {
 
     /// 插入临时代理路由目标；已存在或当前无专属策略组时返回 `false`。
     pub fn insert(&self, target: ProbeTarget) -> bool {
-        let Some(target) = normalize_target(target) else {
+        let Some(target) = target.normalize() else {
             return false;
         };
         let _guard = self
             .write_lock
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = self.snapshot.load();
         if current.probe_group.is_none() || current.targets.contains(&target) {
             return false;
@@ -92,13 +92,13 @@ impl TempProbeRouteTable {
 
     /// 移除指定临时代理路由目标；目标存在时返回 `true`。
     pub fn remove(&self, target: &ProbeTarget) -> bool {
-        let Some(target) = normalize_target(target.clone()) else {
+        let Some(target) = target.clone().normalize() else {
             return false;
         };
         let _guard = self
             .write_lock
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = self.snapshot.load();
         if !current.targets.contains(&target) {
             return false;
@@ -114,7 +114,7 @@ impl TempProbeRouteTable {
         let _guard = self
             .write_lock
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = self.snapshot.load();
         if current.targets.is_empty() {
             return;
@@ -132,7 +132,7 @@ impl TempProbeRouteTable {
         let _guard = self
             .write_lock
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = self.snapshot.load();
         if current.targets.is_empty() {
             return;
@@ -145,7 +145,9 @@ impl TempProbeRouteTable {
 
     /// 判断目标当前是否位于临时代理路由表中。
     pub fn contains(&self, target: &ProbeTarget) -> bool {
-        normalize_target(target.clone())
+        target
+            .clone()
+            .normalize()
             .is_some_and(|norm| self.snapshot.load().targets.contains(&norm))
     }
 
@@ -156,8 +158,8 @@ impl TempProbeRouteTable {
         dst_ip: Option<IpAddr>,
     ) -> Option<(ProbeTarget, String)> {
         let snap = self.snapshot.load();
-        let group = snap.probe_group.as_ref().filter(|name| !name.is_empty())?;
-        if !self.is_group_usable(group) {
+        let group = snap.probe_group.as_ref()?;
+        if !self.is_group_usable_with(self.ss_outbound.load_full().as_ref(), group) {
             return None;
         }
         let candidate = candidate_target(domain, dst_ip)?;
@@ -166,8 +168,20 @@ impl TempProbeRouteTable {
             .map(|matched| (matched.clone(), group.clone()))
     }
 
-    fn is_group_usable(&self, group: &str) -> bool {
-        let Some(holder) = self.ss_outbound.load_full() else {
+    /// 若当前专属 probe 策略组名在已绑定 SS 出站凭据中生效则返回该组名。
+    pub fn effective_probe_group(&self) -> Option<String> {
+        let holder = self.ss_outbound.load_full()?;
+        let group = self.snapshot.load().probe_group.clone()?;
+        self.is_group_usable_with(Some(&holder), &group)
+            .then_some(group)
+    }
+
+    fn is_group_usable_with(
+        &self,
+        holder: Option<&Arc<ArcSwapOption<SsOutbound>>>,
+        group: &str,
+    ) -> bool {
+        let Some(holder) = holder else {
             return true;
         };
         let Some(ss) = holder.load_full() else {
@@ -180,25 +194,11 @@ impl TempProbeRouteTable {
 fn candidate_target(domain: Option<&str>, dst_ip: Option<IpAddr>) -> Option<ProbeTarget> {
     if let Some(raw_domain) = domain {
         let trimmed = raw_domain.trim();
-        if !trimmed.is_empty() {
-            if let Ok(ip) = trimmed.parse::<IpAddr>() {
-                return Some(ProbeTarget::Ip(ip.to_canonical()));
-            }
-            let norm = trimmed.trim_end_matches('.').to_ascii_lowercase();
-            return (!norm.is_empty()).then_some(ProbeTarget::Domain(norm));
+        if let Some(target) = ProbeTarget::parse_str(trimmed) {
+            return Some(target);
         }
     }
     dst_ip.map(|ip| ProbeTarget::Ip(ip.to_canonical()))
-}
-
-fn normalize_target(target: ProbeTarget) -> Option<ProbeTarget> {
-    match target {
-        ProbeTarget::Domain(domain) => {
-            let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-            (!norm.is_empty()).then_some(ProbeTarget::Domain(norm))
-        }
-        ProbeTarget::Ip(ip) => Some(ProbeTarget::Ip(ip.to_canonical())),
-    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use std::{
-    ffi::{CString, c_void},
+    ffi::{CStr, CString, c_void},
     io,
     net::{Ipv4Addr, Ipv6Addr},
     ptr::null_mut,
@@ -38,7 +38,7 @@ pub struct MacosSystemDnsConfig {
     pub interface_name: String,
     pub interface_index: u32,
     pub ipv4_dns: Ipv4Addr,
-    pub ipv6_dns: Ipv6Addr,
+    pub ipv6_dns: Option<Ipv6Addr>,
 }
 
 /// 持有动态存储监听器及其写入的 DNS 值。
@@ -79,16 +79,20 @@ impl RunLoopWakeup {
             cancel: None,
             perform: ignore_wakeup,
         };
+        // SAFETY: `context` 为有效栈上结构体，回调函数无 Rust 引用捕获且返回后不保留指针。
         let source_ref = unsafe { CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &mut context) };
         if source_ref.is_null() {
             return None;
         }
+        // SAFETY: `source_ref` 非空且遵循 Create 规则移交所有权给 `CFRunLoopSource`。
         let source = unsafe { CFRunLoopSource::wrap_under_create_rule(source_ref) };
+        // SAFETY: `kCFRunLoopCommonModes` 为 CoreFoundation 提供的不可变全局常量。
         run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
         Some(Self { run_loop, source })
     }
 
     fn wake(&self) {
+        // SAFETY: `self.source` 与 `self.run_loop` 由本结构体持有且有效，CoreFoundation 允许跨线程唤醒。
         unsafe {
             CFRunLoopSourceSignal(self.source.as_concrete_TypeRef());
             CFRunLoopWakeUp(self.run_loop.as_concrete_TypeRef());
@@ -99,7 +103,7 @@ impl RunLoopWakeup {
 extern "C" fn ignore_wakeup(_: *const c_void) {}
 
 fn run_current_thread_for_result(duration: Duration) -> CFRunLoopRunResult {
-    // CFRunLoop::run_in_mode 驱动调用线程的当前 run loop，直到被唤醒或超时。
+    // SAFETY: `kCFRunLoopDefaultMode` 为 CoreFoundation 提供的不可变全局常量。
     CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, duration, true)
 }
 
@@ -110,10 +114,10 @@ fn run_current_thread_for(duration: Duration) {
 
 struct WatchContext {
     service_key: String,
-    interface_name: String,
+    interface_name: CString,
     interface_index: u32,
     ipv4_dns: Ipv4Addr,
-    ipv6_dns: Ipv6Addr,
+    ipv6_dns: Option<Ipv6Addr>,
     on_error: std::sync::Arc<dyn Fn(io::Error) + Send + Sync>,
 }
 
@@ -122,7 +126,8 @@ impl MacosSystemDns {
         config: MacosSystemDnsConfig,
         on_error: impl Fn(io::Error) + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        validate_config(&config)?;
+        let interface_name = CString::new(config.interface_name.as_str())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "macOS 网络接口名称无效"))?;
         let (commands, receiver) = mpsc::channel();
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
         let watcher = thread::Builder::new()
@@ -130,10 +135,11 @@ impl MacosSystemDns {
             .spawn(move || {
                 worker(
                     config,
+                    interface_name,
                     receiver,
                     ready_sender,
                     std::sync::Arc::new(on_error),
-                )
+                );
             })?;
 
         match ready_receiver.recv() {
@@ -182,25 +188,9 @@ impl Drop for MacosSystemDns {
     }
 }
 
-fn validate_config(config: &MacosSystemDnsConfig) -> io::Result<()> {
-    if config.store_name.is_empty()
-        || config.store_name.contains('\0')
-        || config.service_key.is_empty()
-        || config.service_key.contains('\0')
-        || config.interface_name.is_empty()
-        || config.interface_name.contains('\0')
-        || config.interface_index == 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "macOS DNS 参数无效",
-        ));
-    }
-    Ok(())
-}
-
 fn worker(
     config: MacosSystemDnsConfig,
+    interface_name: CString,
     commands: Receiver<Command>,
     ready: SyncSender<io::Result<RunLoopWakeup>>,
     on_error: std::sync::Arc<dyn Fn(io::Error) + Send + Sync>,
@@ -209,7 +199,7 @@ fn worker(
         callout: reapply_dns,
         info: WatchContext {
             service_key: config.service_key.clone(),
-            interface_name: config.interface_name.clone(),
+            interface_name: interface_name.clone(),
             interface_index: config.interface_index,
             ipv4_dns: config.ipv4_dns,
             ipv6_dns: config.ipv6_dns,
@@ -224,7 +214,7 @@ fn worker(
         let _ = ready.send(Err(io::Error::other("创建系统 DNS 动态存储失败")));
         return;
     };
-    if let Err(error) = write_dns(&store, &config) {
+    if let Err(error) = write_dns(&store, &config, &interface_name) {
         let _ = ready.send(Err(error));
         return;
     }
@@ -240,16 +230,20 @@ fn worker(
         return;
     };
     let run_loop = CFRunLoop::get_current();
+    // SAFETY: `kCFRunLoopCommonModes` 为 CoreFoundation 提供的不可变全局常量。
     run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
     let Some(wakeup) = RunLoopWakeup::new(run_loop.clone()) else {
         let _ = remove_dns(&store, &config.service_key);
+        // SAFETY: `kCFRunLoopCommonModes` 为 CoreFoundation 提供的不可变全局常量。
         run_loop.remove_source(&source, unsafe { kCFRunLoopCommonModes });
         let _ = ready.send(Err(io::Error::other("创建系统 DNS 停止唤醒源失败")));
         return;
     };
     if ready.send(Ok(wakeup.clone())).is_err() {
         let _ = remove_dns(&store, &config.service_key);
+        // SAFETY: `kCFRunLoopCommonModes` 为 CoreFoundation 提供的不可变全局常量。
         run_loop.remove_source(&wakeup.source, unsafe { kCFRunLoopCommonModes });
+        // SAFETY: `kCFRunLoopCommonModes` 为 CoreFoundation 提供的不可变全局常量。
         run_loop.remove_source(&source, unsafe { kCFRunLoopCommonModes });
         return;
     }
@@ -263,12 +257,14 @@ fn worker(
         }
         // 超时返回且未收到退出指令时执行一次只读幂等对账，兜底 configd 异常重启。
         if run_result == CFRunLoopRunResult::TimedOut
-            && let Err(error) = write_dns(&store, &config)
+            && let Err(error) = write_dns(&store, &config, &interface_name)
         {
             on_error(error);
         }
     }
+    // SAFETY: `kCFRunLoopCommonModes` 为 CoreFoundation 提供的不可变全局常量。
     run_loop.remove_source(&wakeup.source, unsafe { kCFRunLoopCommonModes });
+    // SAFETY: `kCFRunLoopCommonModes` 为 CoreFoundation 提供的不可变全局常量。
     run_loop.remove_source(&source, unsafe { kCFRunLoopCommonModes });
 }
 
@@ -314,22 +310,29 @@ fn reapply_dns(
     }
 }
 
-fn write_dns(store: &SCDynamicStore, config: &MacosSystemDnsConfig) -> io::Result<()> {
+fn write_dns(
+    store: &SCDynamicStore,
+    config: &MacosSystemDnsConfig,
+    interface_name: &CStr,
+) -> io::Result<()> {
     write_dns_values(
         store,
         &config.service_key,
-        &config.interface_name,
+        interface_name,
         config.interface_index,
         config.ipv4_dns,
         config.ipv6_dns,
     )
 }
 
-fn build_dns_dictionary(ipv4_dns: Ipv4Addr, ipv6_dns: Ipv6Addr) -> CFDictionary<CFString, CFType> {
-    let servers = [
-        CFString::new(&ipv4_dns.to_string()),
-        CFString::new(&ipv6_dns.to_string()),
-    ];
+fn build_dns_dictionary(
+    ipv4_dns: Ipv4Addr,
+    ipv6_dns: Option<Ipv6Addr>,
+) -> CFDictionary<CFString, CFType> {
+    let mut servers = vec![CFString::new(&ipv4_dns.to_string())];
+    if let Some(ipv6) = ipv6_dns {
+        servers.push(CFString::new(&ipv6.to_string()));
+    }
     let values: [(CFString, CFType); 3] = [
         (
             CFString::new("ServerAddresses"),
@@ -350,24 +353,25 @@ fn build_dns_dictionary(ipv4_dns: Ipv4Addr, ipv6_dns: Ipv6Addr) -> CFDictionary<
 fn write_dns_values(
     store: &SCDynamicStore,
     service_key: &str,
-    interface_name: &str,
+    interface_name: &CStr,
     interface_index: u32,
     ipv4_dns: Ipv4Addr,
-    ipv6_dns: Ipv6Addr,
+    ipv6_dns: Option<Ipv6Addr>,
 ) -> io::Result<()> {
-    let name = CString::new(interface_name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "macOS 网络接口名称无效"))?;
-    if unsafe { libc::if_nametoindex(name.as_ptr()) } != interface_index {
+    // SAFETY: `interface_name` 为预校验的 NUL 结尾 C 字符串。
+    if unsafe { libc::if_nametoindex(interface_name.as_ptr()) } != interface_index {
         return Err(io::Error::other("macOS 网络接口索引已变化"));
     }
     let dictionary = build_dns_dictionary(ipv4_dns, ipv6_dns);
     let key = CFString::new(service_key);
     // 先读取当前值并与目标字典做 CFEqual 等价比较，消除自写入触发的 configd 通知循环。
     if let Some(existing) = store.get(key.clone())
+        // SAFETY: `existing` 与 `dictionary` 均为有效的 CoreFoundation 对象引用。
         && unsafe { CFEqual(existing.as_CFTypeRef(), dictionary.as_CFTypeRef()) != 0 }
     {
         return Ok(());
     }
+    // SAFETY: `store`、`key`、`dictionary` 均为有效的 CoreFoundation 对象引用且在调用期间存活。
     let updated = unsafe {
         system_configuration::sys::dynamic_store::SCDynamicStoreSetValue(
             store.as_concrete_TypeRef(),
@@ -378,6 +382,7 @@ fn write_dns_values(
     if updated != 0 {
         Ok(())
     } else {
+        // SAFETY: `SCError` 为无参函数，读取最近一次 SystemConfiguration 错误码。
         let code = unsafe { sc_error() };
         Err(io::Error::other(format!(
             "写入系统 DNS 失败（SystemConfiguration 错误码：{code}）"

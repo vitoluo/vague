@@ -210,3 +210,41 @@ fn builds_unique_sorted_apps_with_sid_state() {
         ]
     );
 }
+
+#[test]
+fn resolves_sibling_executable_path_next_to_current_exe() {
+    use std::path::{Path, PathBuf};
+
+    let current = if cfg!(windows) {
+        Path::new(r"C:\app\vague.exe")
+    } else {
+        Path::new("/opt/vague/vague")
+    };
+    let name = if cfg!(windows) {
+        "vague-core.exe"
+    } else {
+        "vague-core"
+    };
+    let expected = if cfg!(windows) {
+        PathBuf::from(r"C:\app\vague-core.exe")
+    } else {
+        PathBuf::from("/opt/vague/vague-core")
+    };
+    assert_eq!(
+        super::resolve_sibling_executable_path(current, name).unwrap(),
+        expected
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn uwp_exit_codes_map_to_chinese_messages_and_empty_changes_succeed() {
+    assert_eq!(super::set_uwp_loopback_batch(&[]), Ok(()));
+    assert_eq!(super::format_uwp_helper_exit_code(Some(10)), "UWP 变更参数无效");
+    assert_eq!(super::format_uwp_helper_exit_code(Some(11)), "枚举 UWP 应用容器失败");
+    assert_eq!(super::format_uwp_helper_exit_code(Some(12)), "未找到目标 UWP 应用包族名");
+    assert_eq!(super::format_uwp_helper_exit_code(Some(13)), "读取 UWP 回环豁免配置失败");
+    assert_eq!(super::format_uwp_helper_exit_code(Some(14)), "写入 UWP 回环豁免配置失败");
+    assert!(super::format_uwp_helper_exit_code(Some(99)).contains("99"));
+    assert!(super::format_uwp_helper_exit_code(None).contains("未返回退出码"));
+}

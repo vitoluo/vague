@@ -7,7 +7,7 @@ use std::{
 
 use tokio::sync::{mpsc, watch};
 use vague_core::{
-    SsProxyConfig, TunSessionContext, TunSessionId,
+    SsProxyConfig, TunSessionContext,
     dns::RecordType,
     inbound::tun::run_tun_inbound,
     pipeline::CorePipeline,
@@ -116,7 +116,7 @@ async fn tun_tcp_and_udp_pipeline_routing_shared_physical_close_and_close_all() 
     let (stop_tx, stop_rx) = watch::channel(false);
     let core_control = TunCoreFlowControl::new(SsProxyConfig::with_user_psks(mock_ss.endpoint, SERVER_PSK, [("GroupA".to_owned(), GROUP_A_PSK.to_owned()), ("NodeB".to_owned(), NODE_B_PSK.to_owned())]));
     let observer = Arc::new(RecordingUdpObserver { events: mpsc::unbounded_channel().0 });
-    let tun_task = tokio::spawn(run_tun_inbound(netstack.tcp, netstack.udp, pipeline.clone(), TunSessionContext::new(TunSessionId::new(), stop_rx), core_control, Some(observer)));
+    let tun_task = tokio::spawn(run_tun_inbound(netstack.tcp, netstack.udp, pipeline.clone(), TunSessionContext::new(stop_rx), core_control, Some(observer)));
     let harness = TunTestHarness::spawn(netstack.stack);
 
     verify_tun_tcp_routing(&harness, &pipeline, direct_tcp, &direct_tcp_hits, &mock_ss).await;

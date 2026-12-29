@@ -1,10 +1,9 @@
 mod controlled;
 mod merge;
 mod types;
-mod validate;
 
 #[cfg(test)]
-mod test_support;
+pub(super) mod test_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,16 +11,45 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::app::config::AppConfig;
-use crate::consts::{PROBE_YAML_PATH, RULE_YAML_PATH, RUNTIME_DIR};
+use crate::config::app_config::AppConfig;
+use crate::consts::{CLASH_DATA_DIR, PROBE_YAML_PATH, RULE_YAML_PATH};
 
 use super::core::CoreError;
 use controlled::{
     build_controlled_listener, collect_proxy_targets, managed_dns_value, managed_listener_value,
     managed_rules_value,
 };
+pub(in crate::clash) use controlled::{RESERVED_POLICY_NAMES, is_reserved_policy_name};
 use merge::{merge_config_value, sorted_enabled_configs};
-use validate::{FORBIDDEN_FINAL_KEYS, validate_final_config, validate_seed_credentials};
+
+const STRIPPED_MANAGED_KEYS: &[&str] = &[
+    "authentication",
+    "skip-auth-prefixes",
+    "interface-name",
+    "rule-providers",
+    "tun",
+    "port",
+    "socks-port",
+    "mixed-port",
+    "redir-port",
+    "tproxy-port",
+    "bind-address",
+    "ss-config",
+    "vmess-config",
+    "tuic-server",
+    "tunnels",
+    "external-controller-tls",
+    "external-controller-unix",
+    "external-controller-pipe",
+    "external-controller-routing-mark",
+    "external-ui",
+    "external-ui-url",
+    "external-ui-name",
+    "geodata-mode",
+    "geo-auto-update",
+    "geo-update-interval",
+    "geox-url",
+];
 
 pub(crate) use types::{
     ControlledListener, ControllerEndpoint, RuntimeCandidate, SensitiveString,
@@ -32,11 +60,14 @@ pub(crate) use types::ControlledUser;
 const MANAGED_REWRITTEN_KEYS: &[&str] = &["listeners", "secret", "rules", "dns"];
 
 fn resolve_runtime_dir(root: &Path) -> Result<PathBuf, CoreError> {
-    let runtime_dir = root.join(RUNTIME_DIR);
+    let runtime_dir = root.join(CLASH_DATA_DIR);
     let runtime_dir = fs::canonicalize(&runtime_dir)
         .map_err(|error| CoreError::Io("解析核心数据目录失败".into(), error))?;
-    if !runtime_dir.is_absolute() || !runtime_dir.is_dir() {
-        return Err(CoreError::Serialize);
+    if !runtime_dir.is_dir() {
+        return Err(CoreError::Io(
+            "核心数据目录无效".into(),
+            std::io::Error::new(std::io::ErrorKind::NotADirectory, "运行路径不是目录"),
+        ));
     }
     Ok(runtime_dir)
 }
@@ -46,22 +77,26 @@ fn apply_managed_overrides(
     listener: &ControlledListener,
     controller: &ControllerEndpoint,
 ) {
-    for key in FORBIDDEN_FINAL_KEYS
+    for key in STRIPPED_MANAGED_KEYS
         .iter()
         .chain(MANAGED_REWRITTEN_KEYS.iter())
     {
         map.remove(*key);
     }
     map.insert("mode".into(), Value::String("rule".into()));
-    map.insert("geodata-mode".into(), Value::Bool(true));
-    map.insert("geo-auto-update".into(), Value::Bool(true));
+    map.insert(
+        "geodata-loader".into(),
+        Value::String("memconservative".into()),
+    );
     map.insert("allow-lan".into(), Value::Bool(false));
     map.insert(
         "listeners".into(),
         Value::Array(vec![managed_listener_value(listener)]),
     );
     map.insert("rules".into(), managed_rules_value(listener));
-    map.insert("dns".into(), managed_dns_value());
+    let dns = crate::config::proxy_config::try_get()
+        .map_or_else(vague_rule::proxy_config::DnsConfig::default, |cfg| cfg.dns);
+    map.insert("dns".into(), managed_dns_value(&dns));
     map.insert(
         "external-controller".into(),
         Value::String(controller.address().to_string()),
@@ -91,44 +126,34 @@ fn format_merged_configs(cfg: &AppConfig) -> String {
     }
 }
 
-fn count_extracted_rules(rule_yaml: &str) -> (usize, usize) {
-    let Ok(value) = serde_saphyr::from_str::<Value>(rule_yaml) else {
-        return (0, 0);
-    };
-    let rules = value
-        .get("rules")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let providers = value
-        .get("rule-providers")
-        .and_then(Value::as_object)
-        .map_or(0, Map::len);
-    (rules, providers)
-}
-
-/// 构造完整内存运行候选，不读取或写入旧 runtime/config.yaml。
+/// 构造完整内存运行候选，不读取或写入旧 data/runtime/config.yaml。
 pub(crate) fn merge_config(
     root: &Path,
     cfg: &AppConfig,
     listener: ControlledListener,
     controller: ControllerEndpoint,
 ) -> Result<RuntimeCandidate, CoreError> {
-    validate_seed_credentials(&listener, &controller)?;
     let runtime_dir = resolve_runtime_dir(root)?;
 
     let mut merged = merge_config_value(root, cfg)?;
     let probe_group = super::probe_group::inject_probe_group(&mut merged);
     let inject_probe_rules = probe_group
         .as_ref()
-        .filter(|_| vague_core::probe::has_valid_probe_rules(&root.join(PROBE_YAML_PATH)))
+        .filter(|_| {
+            vague_rule::probe::has_valid_probe_rules_with_warnings(
+                &root.join(PROBE_YAML_PATH),
+                &mut crate::log::warning,
+            )
+        })
         .map(|group| group.name.as_str());
-    let rule_yaml = super::rule_extract::extract_rules_with_probe(&merged, inject_probe_rules)?;
-    let (rule_count, provider_count) = count_extracted_rules(&rule_yaml);
+    let extracted = super::rule_extract::extract_rules_with_probe(&merged, inject_probe_rules)?;
     crate::log::debug(format_args!(
-        "配置合并完成 顺序=[{}] 提取规则={rule_count} 规则集={provider_count}",
-        format_merged_configs(cfg)
+        "配置合并完成 顺序=[{}] 提取规则={} 规则集={}",
+        format_merged_configs(cfg),
+        extracted.rule_count,
+        extracted.provider_count
     ));
-    let targets = collect_proxy_targets(&merged, &rule_yaml)?;
+    let targets = collect_proxy_targets(&merged, &extracted.proxy_targets);
     let listener = build_controlled_listener(listener, &targets, &controller)?;
 
     let map = merged.as_object_mut().ok_or(CoreError::Serialize)?;
@@ -137,7 +162,7 @@ pub(crate) fn merge_config(
     build_candidate_from_value(
         runtime_dir,
         root.join(RULE_YAML_PATH),
-        Arc::from(rule_yaml),
+        extracted,
         merged,
         Arc::new(listener),
         Arc::new(controller),
@@ -145,50 +170,16 @@ pub(crate) fn merge_config(
     )
 }
 
-fn build_bootstrap_yaml(
-    value: &mut Value,
-    yaml: &Arc<str>,
-    expected_log_level: &str,
-) -> Result<Arc<str>, CoreError> {
-    // 运行日志等级不是 info 时需要单独生成 bootstrap_yaml 以加快冷启动就绪判定。
-    if expected_log_level != "info" {
-        value["log-level"] = Value::String("info".into());
-        Ok(Arc::from(
-            serde_saphyr::to_string(value).map_err(|_| CoreError::Serialize)?,
-        ))
-    } else {
-        Ok(Arc::clone(yaml))
-    }
-}
-
 fn build_candidate_from_value(
     runtime_dir: PathBuf,
     rule_yaml_path: PathBuf,
-    rule_yaml: Arc<str>,
-    mut value: Value,
+    extracted: super::rule_extract::ExtractedRules,
+    value: Value,
     listener: Arc<ControlledListener>,
     controller: Arc<ControllerEndpoint>,
     probe_group: Option<super::probe_group::InjectedProbeGroup>,
 ) -> Result<RuntimeCandidate, CoreError> {
-    validate_final_config(&value, &listener, &controller)?;
-    let yaml = serde_saphyr::to_string(&value).map_err(|_| CoreError::Serialize)?;
-    if yaml.trim().is_empty() {
-        return Err(CoreError::Serialize);
-    }
-    let yaml: Arc<str> = Arc::from(yaml);
-
-    let expected_mode = value
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("rule")
-        .to_owned();
-    let expected_log_level = value
-        .get("log-level")
-        .and_then(Value::as_str)
-        .unwrap_or("info")
-        .to_owned();
-    let expected_ipv6 = value.get("ipv6").and_then(Value::as_bool).unwrap_or(false);
-    let bootstrap_yaml = build_bootstrap_yaml(&mut value, &yaml, &expected_log_level)?;
+    let yaml: Arc<str> = Arc::from(serde_saphyr::to_string(&value).map_err(|_| CoreError::Serialize)?);
 
     let (probe_group_name, probe_group_members) = match probe_group {
         Some(group) => (Some(Arc::from(group.name)), Arc::from(group.members)),
@@ -198,16 +189,13 @@ fn build_candidate_from_value(
     Ok(RuntimeCandidate {
         runtime_dir,
         rule_yaml_path,
-        rule_yaml,
+        rule_yaml: Arc::from(extracted.yaml),
         yaml,
-        bootstrap_yaml,
         listener,
         controller,
-        expected_mode: Arc::from(expected_mode),
-        expected_log_level: Arc::from(expected_log_level),
-        expected_ipv6,
         probe_group_name,
         probe_group_members,
+        providers: Arc::new(extracted.providers),
     })
 }
 

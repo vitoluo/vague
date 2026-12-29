@@ -78,13 +78,13 @@ fn skip_matcher_from_entries_accepts_geodata_rules_without_external_store() {
 #[test]
 fn auto_skip_store_handles_missing_and_corrupt_files() {
     let missing = temp_auto_skip_path("missing");
-    let store = AutoSkipStore::load(missing.clone());
+    let store = AutoSkipStore::load(missing.clone(), 7);
     assert!(!store.contains(&ProbeTarget::Domain("a.example".to_owned())));
     let _ = fs::remove_dir_all(missing.parent().unwrap());
 
     let corrupt = temp_auto_skip_path("corrupt");
     fs::write(&corrupt, "targets: [invalid").unwrap();
-    let store = AutoSkipStore::load(corrupt.clone());
+    let store = AutoSkipStore::load(corrupt.clone(), 7);
     assert!(!store.contains(&ProbeTarget::Domain("a.example".to_owned())));
     let _ = fs::remove_dir_all(corrupt.parent().unwrap());
 }
@@ -92,7 +92,7 @@ fn auto_skip_store_handles_missing_and_corrupt_files() {
 #[test]
 fn auto_skip_store_roundtrip_and_concurrent_persist() {
     let path = temp_auto_skip_path("roundtrip");
-    let store = Arc::new(AutoSkipStore::load(path.clone()));
+    let store = Arc::new(AutoSkipStore::load(path.clone(), 7));
     assert!(store.insert(ProbeTarget::Domain("Example.COM.".to_owned())));
     assert!(!store.insert(ProbeTarget::Domain("example.com".to_owned())));
     let mapped_v6: IpAddr = "::ffff:198.51.100.5".parse().unwrap();
@@ -112,11 +112,50 @@ fn auto_skip_store_roundtrip_and_concurrent_persist() {
     }
     store.persist_current().unwrap();
 
-    let reloaded = AutoSkipStore::load(path.clone());
+    let reloaded = AutoSkipStore::load(path.clone(), 7);
     assert!(reloaded.contains(&ProbeTarget::Domain("example.com".to_owned())));
     assert!(reloaded.contains(&ProbeTarget::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)))));
     for idx in 0..8 {
         assert!(reloaded.contains(&ProbeTarget::Domain(format!("host-{idx}.test"))));
     }
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn auto_skip_store_prunes_expired_entries_and_updates_ttl() {
+    let path = temp_auto_skip_path("ttl_prune");
+    let now = now_unix_secs();
+    let old_ts = now.saturating_sub(10 * SECS_PER_DAY);
+    let fresh_ts = now.saturating_sub(SECS_PER_DAY);
+    fs::write(
+        &path,
+        format!(
+            "targets:\n  - target: expired.example\n    skipped_at: {old_ts}\n  - target: fresh.example\n    skipped_at: {fresh_ts}\n"
+        ),
+    )
+    .unwrap();
+
+    let store = AutoSkipStore::load(path.clone(), 7);
+    assert!(store.contains(&ProbeTarget::Domain("fresh.example".to_owned())));
+    assert!(!store.contains(&ProbeTarget::Domain("expired.example".to_owned())));
+
+    store.persist_current().unwrap();
+    let persisted = fs::read_to_string(&path).unwrap();
+    assert!(persisted.contains("skipped_at"));
+    assert!(!persisted.contains("expired.example"));
+
+    // 调小 TTL 触发立即清理
+    let two_days_old = now.saturating_sub(2 * SECS_PER_DAY);
+    fs::write(
+        &path,
+        format!(
+            "targets:\n  - target: two-days.example\n    skipped_at: {two_days_old}\n  - target: now.example\n    skipped_at: {now}\n"
+        ),
+    )
+    .unwrap();
+    let store2 = AutoSkipStore::load(path.clone(), 7);
+    assert!(store2.set_ttl_days(1));
+    assert!(!store2.contains(&ProbeTarget::Domain("two-days.example".to_owned())));
+    assert!(store2.contains(&ProbeTarget::Domain("now.example".to_owned())));
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }

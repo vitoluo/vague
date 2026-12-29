@@ -139,7 +139,7 @@ impl WindowsFirewall {
             .map(|path| {
                 AppIdConditionBuilder::default()
                     .equal(path.as_os_str())
-                    .map(|builder| builder.build())
+                    .map(wfp::AppIdConditionBuilder::build)
             })
             .collect::<io::Result<Vec<_>>>()?;
 
@@ -218,7 +218,10 @@ impl Drop for WindowsFirewall {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "WFP 规则注册封装需传入子层、网络层、传输协议、端口、动作、权重与规则名"
+)]
 fn add_rule(
     transaction: &Transaction<'_>,
     sublayer: wfp::Guid,

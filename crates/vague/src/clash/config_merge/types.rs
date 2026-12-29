@@ -1,11 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::collections::BTreeMap;
-
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use vague_rule::parser::ParsedRuleProvider;
 
 use super::super::core::CoreError;
 
@@ -84,7 +81,7 @@ impl ControlledListener {
         endpoint: SocketAddr,
         password: SensitiveString,
     ) -> Result<Self, CoreError> {
-        validate_listener_base(&name, endpoint, &password)?;
+        validate_listener_base(&name, endpoint)?;
         Ok(Self {
             name,
             endpoint,
@@ -100,7 +97,7 @@ impl ControlledListener {
         password: SensitiveString,
         users: Vec<ControlledUser>,
     ) -> Result<Self, CoreError> {
-        validate_listener_base(&name, endpoint, &password)?;
+        validate_listener_base(&name, endpoint)?;
         validate_listener_users(&users)?;
         Ok(Self {
             name,
@@ -140,21 +137,7 @@ impl ControlledListener {
     }
 }
 
-pub(super) fn decode_16byte_base64(value: &str) -> Result<(), CoreError> {
-    let decoded = BASE64_STANDARD
-        .decode(value)
-        .map_err(|_| CoreError::Serialize)?;
-    if decoded.len() != 16 {
-        return Err(CoreError::Serialize);
-    }
-    Ok(())
-}
-
-pub(super) fn validate_listener_base(
-    name: &str,
-    endpoint: SocketAddr,
-    _password: &SensitiveString,
-) -> Result<(), CoreError> {
+pub(super) fn validate_listener_base(name: &str, endpoint: SocketAddr) -> Result<(), CoreError> {
     if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
         return Err(CoreError::Serialize);
     }
@@ -215,14 +198,11 @@ pub(crate) struct RuntimeCandidate {
     pub(super) rule_yaml_path: PathBuf,
     pub(super) rule_yaml: Arc<str>,
     pub(super) yaml: Arc<str>,
-    pub(super) bootstrap_yaml: Arc<str>,
     pub(super) listener: Arc<ControlledListener>,
     pub(super) controller: Arc<ControllerEndpoint>,
-    pub(super) expected_mode: Arc<str>,
-    pub(super) expected_log_level: Arc<str>,
-    pub(super) expected_ipv6: bool,
     pub(super) probe_group_name: Option<Arc<str>>,
     pub(super) probe_group_members: Arc<[String]>,
+    pub(super) providers: Arc<HashMap<String, ParsedRuleProvider>>,
 }
 
 impl RuntimeCandidate {
@@ -242,28 +222,12 @@ impl RuntimeCandidate {
         &self.yaml
     }
 
-    pub(crate) fn bootstrap_yaml(&self) -> &str {
-        &self.bootstrap_yaml
-    }
-
     pub(crate) fn listener(&self) -> &Arc<ControlledListener> {
         &self.listener
     }
 
     pub(crate) fn controller(&self) -> &Arc<ControllerEndpoint> {
         &self.controller
-    }
-
-    pub(crate) fn expected_mode(&self) -> &str {
-        &self.expected_mode
-    }
-
-    pub(crate) fn expected_log_level(&self) -> &str {
-        &self.expected_log_level
-    }
-
-    pub(crate) fn expected_ipv6(&self) -> bool {
-        self.expected_ipv6
     }
 
     pub(crate) fn probe_group_name(&self) -> Option<&str> {
@@ -276,5 +240,9 @@ impl RuntimeCandidate {
 
     pub(crate) fn has_probe_member(&self, target: &str) -> bool {
         self.probe_group_members.iter().any(|member| member == target)
+    }
+
+    pub(crate) fn providers(&self) -> &Arc<HashMap<String, ParsedRuleProvider>> {
+        &self.providers
     }
 }

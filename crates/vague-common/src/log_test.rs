@@ -23,7 +23,7 @@ fn writes_one_shared_daily_log_file_with_read_write_access() {
     #[cfg(unix)]
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o666
+        0o644
     );
 
     drop(logger);
@@ -69,7 +69,7 @@ impl Drop for HookResetGuard {
 fn with_hook_test(run: impl FnOnce()) {
     let _guard = HOOK_TEST_MUTEX
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _reset = HookResetGuard;
     set_hook(None);
     run();

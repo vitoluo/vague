@@ -2,13 +2,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use super::snapshot::{
-    MANAGED_SESSION, STOP_EPOCH, STOP_REQUESTS, lifecycle_wake, stop_request_wake,
+    STOP_EPOCH, STOP_REQUESTS, SUPERVISOR_STATE, lifecycle_wake, stop_request_wake,
     withdraw_identity_snapshot,
 };
 use super::types::{CoreError, CoreIdentity, SupervisorStatus};
 
 pub(super) struct StartOperation {
-    pub(super) id: u64,
     pub(super) stop_epoch: u64,
     pub(super) cancel: tokio::sync::watch::Sender<bool>,
     pub(super) done: tokio::sync::watch::Sender<bool>,
@@ -44,8 +43,12 @@ impl Drop for StartOperationGuard {
             if let Some(process) = self.operation.previous_process.as_ref() {
                 revoke_process_owner(process);
             }
-            if let Ok(owner) = self.operation.process_owner.lock()
-                && let Some(process) = owner.as_ref()
+            if let Some(process) = self
+                .operation
+                .process_owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
             {
                 revoke_process_owner(process);
             }
@@ -87,15 +90,16 @@ impl Drop for StopRequestGuard {
 }
 
 impl StartOperation {
-    pub(super) fn new(id: u64, stop_epoch: u64) -> Arc<Self> {
+    pub(super) fn new(stop_epoch: u64) -> Arc<Self> {
         let (cancel, _) = tokio::sync::watch::channel(false);
         let (done, _) = tokio::sync::watch::channel(false);
-        let previous_process = MANAGED_SESSION
+        let previous_process = SUPERVISOR_STATE
             .lock()
-            .ok()
-            .and_then(|session| session.as_ref().map(|session| session.process.clone()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session
+            .as_ref()
+            .map(|session| session.process.clone());
         Arc::new(Self {
-            id,
             stop_epoch,
             cancel,
             done,
@@ -119,8 +123,6 @@ pub(super) struct ProcessOwner {
     pub(super) cancel: tokio::sync::watch::Sender<bool>,
     pub(super) finished: tokio::sync::watch::Receiver<bool>,
     pub(super) status: tokio::sync::watch::Receiver<SupervisorStatus>,
-    pub(super) checks:
-        tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<SupervisorStatus>>,
     pub(super) join: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>,
 }
 
@@ -147,9 +149,7 @@ impl UpdateFailureGuard {
     }
 
     pub(super) fn invalidate(&self) {
-        self.process.identity.mark_dead();
-        withdraw_identity_snapshot(&self.process.identity);
-        self.process.cancel.send_replace(true);
+        revoke_process_owner(&self.process);
     }
 }
 
@@ -162,41 +162,15 @@ impl Drop for UpdateFailureGuard {
 }
 
 impl ProcessOwner {
-    pub(super) async fn check_status_until(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> SupervisorStatus {
+    pub(super) fn current_status(&self) -> SupervisorStatus {
         let current = *self.status.borrow();
         if current != SupervisorStatus::Alive {
             return current;
         }
         if !self.identity.is_alive() {
-            return SupervisorStatus::CheckError;
-        }
-        let (reply, result) = tokio::sync::oneshot::channel();
-        if self.checks.send(reply).is_err() {
-            let current = *self.status.borrow();
-            return if current == SupervisorStatus::Alive {
-                SupervisorStatus::CheckError
-            } else {
-                current
-            };
-        }
-        let result = tokio::select! {
-            biased;
-            result = result => Some(result),
-            _ = tokio::time::sleep_until(deadline) => None,
-        };
-        match result {
-            Some(Ok(status)) => status,
-            Some(Err(_)) | None => {
-                let current = *self.status.borrow();
-                if current == SupervisorStatus::Alive {
-                    SupervisorStatus::CheckError
-                } else {
-                    current
-                }
-            }
+            SupervisorStatus::CheckError
+        } else {
+            SupervisorStatus::Alive
         }
     }
 

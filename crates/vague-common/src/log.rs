@@ -90,11 +90,20 @@ fn open_log_file(directory: &Path, date: NaiveDate) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o666);
+        options.mode(0o644);
     }
 
     let file = options.open(&path)?;
-    set_log_file_permissions(&path)?;
+    #[cfg(unix)]
+    match crate::fs::sync_file_permissions_with_parent(directory, &path, 0o644) {
+        Ok(None) => {}
+        Ok(Some(error)) => write_console(&format!(
+            "对齐日志文件属主失败（{}）：{error}",
+            path.display()
+        )),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(error) => return Err(error),
+    }
     Ok(file)
 }
 
@@ -112,8 +121,10 @@ fn cleanup_old_log_files(directory: &Path, today: NaiveDate) -> io::Result<()> {
         let Some(date) = parse_log_date(&file_name) else {
             continue;
         };
-        if date < cutoff {
-            fs::remove_file(entry.path())?;
+        if date < cutoff
+            && let Err(error) = fs::remove_file(entry.path())
+        {
+            write_console(&format!("删除过期日志文件失败 ({file_name}): {error}"));
         }
     }
     Ok(())
@@ -127,38 +138,10 @@ fn parse_log_date(file_name: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(date, "%Y%m%d").ok()
 }
 
-#[cfg(unix)]
-fn set_log_file_permissions(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut permissions = fs::metadata(path)?.permissions();
-    if permissions.mode() & 0o777 == 0o666 {
-        return Ok(());
-    }
-    permissions.set_mode(0o666);
-    match fs::set_permissions(path, permissions) {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
-        result => result,
-    }
-}
-
-#[cfg(windows)]
-// Windows 文件创建后可能继承目录只读标记，此处仅在 Windows 平台清除只读属性。
-#[allow(clippy::permissions_set_readonly_false)]
-fn set_log_file_permissions(path: &Path) -> io::Result<()> {
-    let mut permissions = fs::metadata(path)?.permissions();
-    if permissions.readonly() {
-        permissions.set_readonly(false);
-        fs::set_permissions(path, permissions)?;
-    }
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn set_log_file_permissions(_path: &Path) -> io::Result<()> {
-    Ok(())
-}
-
+#[expect(
+    clippy::expect_used,
+    reason = "Asia/Shanghai 固定偏移 +08:00（28800 秒）恒在 FixedOffset 有效范围内"
+)]
 fn shanghai_now() -> DateTime<FixedOffset> {
     let offset =
         FixedOffset::east_opt(SHANGHAI_OFFSET_SECONDS).expect("Asia/Shanghai 时区偏移量必须有效");
@@ -170,6 +153,11 @@ pub fn shanghai_timestamp() -> String {
     shanghai_now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()
 }
 
+/// 返回 Asia/Shanghai 时区的当前 RFC 3339 时间戳。
+pub fn shanghai_rfc3339() -> String {
+    shanghai_now().to_rfc3339()
+}
+
 /// 注册或清除全局日志钩子（在日志锁外异步安全调用）。
 pub fn set_hook(hook: Option<LogHook>) {
     let slot = LOG_HOOK.get_or_init(|| Mutex::new(None));
@@ -178,7 +166,11 @@ pub fn set_hook(hook: Option<LogHook>) {
     }
 }
 
-fn write_console(message: &str) {
+#[expect(
+    clippy::print_stderr,
+    reason = "日志模块唯一的控制台 stderr 输出出口"
+)]
+pub fn write_console(message: &str) {
     std::eprintln!("{message}");
 }
 
@@ -243,21 +235,21 @@ fn write_logger(level: LogLevel, message: &str) {
     }
 }
 
-fn emit_hook(timestamp: &str, level: LogLevel, message: &str) {
+fn emit_hook(level: LogLevel, message: &str) {
     let hook = LOG_HOOK
         .get()
         .and_then(|slot| slot.lock().ok())
         .and_then(|guard| guard.clone());
     if let Some(hook) = hook {
-        hook(timestamp, level.tag(), message);
+        let timestamp = shanghai_timestamp();
+        hook(&timestamp, level.tag(), message);
     }
 }
 
 fn log(level: LogLevel, args: Arguments<'_>) {
     let message = args.to_string();
-    let timestamp = shanghai_timestamp();
     write_logger(level, &message);
-    emit_hook(&timestamp, level, &message);
+    emit_hook(level, &message);
 }
 
 fn write_console_message(level: LogLevel, message: &str) {

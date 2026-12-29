@@ -26,7 +26,7 @@ fn temp_data_dir(prefix: &str) -> PathBuf {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("vague_tun_inbound_{prefix}_{ts}_{seq}"));
     fs::create_dir_all(dir.join("ruleset")).unwrap();
-    fs::create_dir_all(dir.join("runtime")).unwrap();
+    fs::create_dir_all(dir.join("geodata")).unwrap();
     dir
 }
 
@@ -248,6 +248,49 @@ async fn distinguishes_tun_exclusion_from_ordinary_direct_preserves_domain_and_f
             port: 443,
         }
     );
+    assert_eq!(proxy_flow.ip_family_hint(), None);
+    assert_eq!(direct_flow.ip_family_hint(), Some(IpFamily::V4));
+
+    let fake_v6 = pipeline
+        .fake_ips()
+        .get_ip("secret-v6.example", RecordType::Aaaa)
+        .unwrap();
+    let v6_flow = resolve_tun_flow(
+        &pipeline,
+        FlowEndpoints::from_tcp(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 1)), 50001),
+            SocketAddr::new(fake_v6, 443),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v6_flow.ip_family_hint(), None);
+
+    // 验证 Fake-IPv6 域名在 RouteRequest 层同样传 ip_family_hint == None，可命中 IPv4 IP-CIDR 规则。
+    let cidr_dir = temp_data_dir("fake_v6_cidr");
+    let cidr_pipeline = build_test_pipeline(
+        &cidr_dir,
+        "rules:\n  - IP-CIDR,93.184.216.0/24,GroupA\n  - MATCH,REJECT\n",
+        TunExclusions::default(),
+        Arc::new(StubResolver(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)))),
+        HashMap::new(),
+    );
+    let cidr_fake_v6 = cidr_pipeline
+        .fake_ips()
+        .get_ip("v4-cidr.example", RecordType::Aaaa)
+        .unwrap();
+    let cidr_flow = resolve_tun_flow(
+        &cidr_pipeline,
+        FlowEndpoints::from_tcp(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 1)), 50002),
+            SocketAddr::new(cidr_fake_v6, 443),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cidr_flow.action(), &RouteAction::Proxy("GroupA".to_owned()));
+    cidr_pipeline.shutdown().await;
+    let _ = fs::remove_dir_all(&cidr_dir);
 
     pipeline.shutdown().await;
     let _ = fs::remove_dir_all(&dir);

@@ -19,7 +19,8 @@ fn excludes_system_and_configured_pids() {
 
 #[test]
 fn excludes_loopback_link_local_multicast_and_tun_ranges() {
-    let filter = ConnectionResetFilter::new();
+    let mut filter = ConnectionResetFilter::new();
+    filter.exclude_tun_ipv4_cidr(Ipv4Addr::new(198, 18, 0, 0), 15);
     let normal_local = Ipv4Addr::new(192, 168, 1, 20);
     let normal_remote = Ipv4Addr::new(93, 184, 216, 34);
 
@@ -71,6 +72,31 @@ fn excludes_loopback_link_local_multicast_and_tun_ranges() {
         5000,
         None,
         &filter
+    ));
+
+    let mut custom_filter = ConnectionResetFilter::new();
+    custom_filter.exclude_tun_ipv4_cidr(Ipv4Addr::new(100, 64, 0, 0), 10);
+    assert!(!should_reset_ipv4_tcp(
+        Ipv4Addr::new(100, 64, 0, 1),
+        normal_remote,
+        5000,
+        None,
+        &custom_filter
+    ));
+    assert!(!should_reset_ipv4_tcp(
+        normal_local,
+        Ipv4Addr::new(100, 64, 2, 10),
+        5000,
+        None,
+        &custom_filter
+    ));
+    // 默认池未被配置为排除时不受影响。
+    assert!(should_reset_ipv4_tcp(
+        Ipv4Addr::new(198, 18, 0, 1),
+        normal_remote,
+        5000,
+        None,
+        &custom_filter
     ));
 }
 

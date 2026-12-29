@@ -84,8 +84,8 @@ fn assert_icmp_unreachable_conditions(
     );
     assert_eq!(conditions[0].matchType, FWP_MATCH_EQUAL);
     assert_eq!(conditions[0].conditionValue.r#type, FWP_UINT32);
-    // SAFETY: arrival_interface_condition 使用 FWP_UINT32 联合字段保存接口索引。
     assert_eq!(
+        // SAFETY: `arrival_interface_condition` 使用 `FWP_UINT32` 联合字段保存接口索引。
         unsafe { conditions[0].conditionValue.Anonymous.uint32 },
         expected_if_index
     );
@@ -96,8 +96,8 @@ fn assert_icmp_unreachable_conditions(
     );
     assert_eq!(conditions[1].matchType, FWP_MATCH_EQUAL);
     assert_eq!(conditions[1].conditionValue.r#type, FWP_UINT8);
-    // SAFETY: embedded_protocol_condition 使用 FWP_UINT8 联合字段保存协议号。
     assert_eq!(
+        // SAFETY: `embedded_protocol_condition` 使用 `FWP_UINT8` 联合字段保存协议号。
         unsafe { conditions[1].conditionValue.Anonymous.uint8 },
         UDP_PROTOCOL
     );
@@ -108,8 +108,8 @@ fn assert_icmp_unreachable_conditions(
     );
     assert_eq!(conditions[2].matchType, FWP_MATCH_EQUAL);
     assert_eq!(conditions[2].conditionValue.r#type, FWP_UINT16);
-    // SAFETY: icmp_type_condition 使用 FWP_UINT16 联合字段保存 ICMP 类型。
     assert_eq!(
+        // SAFETY: `icmp_type_condition` 使用 `FWP_UINT16` 联合字段保存 ICMP 类型。
         unsafe { conditions[2].conditionValue.Anonymous.uint16 },
         expected_type
     );
@@ -120,8 +120,8 @@ fn assert_icmp_unreachable_conditions(
     );
     assert_eq!(conditions[3].matchType, FWP_MATCH_EQUAL);
     assert_eq!(conditions[3].conditionValue.r#type, FWP_UINT16);
-    // SAFETY: icmp_code_condition 使用 FWP_UINT16 联合字段保存 ICMP 代码。
     assert_eq!(
+        // SAFETY: `icmp_code_condition` 使用 `FWP_UINT16` 联合字段保存 ICMP 代码。
         unsafe { conditions[3].conditionValue.Anonymous.uint16 },
         expected_code
     );

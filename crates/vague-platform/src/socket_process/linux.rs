@@ -23,7 +23,6 @@ const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const NLM_F_REQUEST: u16 = 0x01;
 #[cfg(target_os = "linux")]
 const NLM_F_DUMP: u16 = 0x300;
-const NLMSG_NOOP: u16 = 0x01;
 const NLMSG_ERROR: u16 = 0x02;
 const NLMSG_DONE: u16 = 0x03;
 
@@ -192,9 +191,7 @@ pub(super) fn lookup_socket_processes(
     let mut target_inodes = HashSet::new();
     let mut target_uids = HashSet::new();
     for item in &matched_sockets {
-        if let Some((inode, uid)) = *item
-            && inode != 0
-        {
+        if let Some((inode, uid)) = *item {
             target_inodes.insert(inode);
             target_uids.insert(uid);
         }
@@ -221,6 +218,7 @@ pub(super) fn lookup_socket_processes(
 
 #[cfg(target_os = "linux")]
 fn open_diag_socket() -> io::Result<OwnedFd> {
+    // SAFETY: 创建 Netlink sock_diag 数据报套接字，参数均为有效常量。
     let fd = unsafe {
         libc::socket(
             libc::AF_NETLINK,
@@ -231,6 +229,7 @@ fn open_diag_socket() -> io::Result<OwnedFd> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` 为上方 `socket` 系统调用新返回且尚未包装的拥有型文件描述符。
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
@@ -247,8 +246,14 @@ fn build_tcp_v4_req(
         idiag_cookie: [u32::MAX; 2],
         ..Default::default()
     };
-    id.idiag_src[..4].copy_from_slice(&local_ip.octets());
-    id.idiag_dst[..4].copy_from_slice(&remote_ip.octets());
+    if let Some((src, dst)) = id
+        .idiag_src
+        .first_chunk_mut::<4>()
+        .zip(id.idiag_dst.first_chunk_mut::<4>())
+    {
+        src.copy_from_slice(&local_ip.octets());
+        dst.copy_from_slice(&remote_ip.octets());
+    }
     InetDiagReqV2 {
         sdiag_family: LINUX_AF_INET,
         sdiag_protocol: IPPROTO_TCP,
@@ -320,10 +325,12 @@ fn send_and_recv_diag(
         req,
     };
 
+    // SAFETY: `libc::sockaddr_nl` 为纯 C POD 结构体，全零初始化有效。
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
     addr.nl_pid = 0;
 
+    // SAFETY: `SockDiagRequest` 为 `#[repr(C)]` 纯字节布局且无未初始化填充，`packet` 在当前作用域存活。
     let packet_bytes = unsafe {
         std::slice::from_raw_parts(
             (&raw const packet).cast::<u8>(),
@@ -331,6 +338,7 @@ fn send_and_recv_diag(
         )
     };
     loop {
+        // SAFETY: `sock` 为有效 fd，`packet_bytes` 与 `addr` 指针及长度匹配且在调用期间存活。
         let sent = unsafe {
             libc::sendto(
                 sock.as_raw_fd(),
@@ -355,6 +363,7 @@ fn send_and_recv_diag(
     let mut entries = Vec::new();
     loop {
         let peeked = loop {
+            // SAFETY: `sock` 为有效 fd，`buffer` 为长度 `buffer.len()` 的可写字节缓冲。
             let n = unsafe {
                 libc::recv(
                     sock.as_raw_fd(),
@@ -378,6 +387,7 @@ fn send_and_recv_diag(
         }
 
         let received = loop {
+            // SAFETY: `sock` 为有效 fd，`buffer` 已扩容至足够长度并可写。
             let n = unsafe {
                 libc::recv(
                     sock.as_raw_fd(),
@@ -396,7 +406,13 @@ fn send_and_recv_diag(
             break n as usize;
         };
 
-        let parsed = parse_netlink_frames(&buffer[..received], seq)?;
+        let Some(packet_slice) = buffer.get(..received) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Netlink 接收长度越界",
+            ));
+        };
+        let parsed = parse_netlink_frames(packet_slice, seq)?;
         if parsed.enoent && !is_dump {
             return Ok(Vec::new());
         }
@@ -422,14 +438,19 @@ pub(crate) fn parse_netlink_frames(
     let mut enoent = false;
     let mut offset = 0usize;
 
-    while offset.saturating_add(size_of::<NlMsgHdr>()) <= bytes.len() {
-        let hdr = unsafe { std::ptr::read_unaligned(bytes[offset..].as_ptr().cast::<NlMsgHdr>()) };
+    while let Some(remaining) = bytes.get(offset..)
+        && remaining.len() >= size_of::<NlMsgHdr>()
+    {
+        // SAFETY: `remaining.len() >= size_of::<NlMsgHdr>()` 已校验，非对齐读取避免对齐假设。
+        let hdr = unsafe { std::ptr::read_unaligned(remaining.as_ptr().cast::<NlMsgHdr>()) };
         let msg_len = hdr.nlmsg_len as usize;
-        if msg_len < size_of::<NlMsgHdr>() || offset.saturating_add(msg_len) > bytes.len() {
+        let Some(msg_slice) = remaining.get(..msg_len) else {
             break;
-        }
+        };
+        let Some(payload) = msg_slice.get(size_of::<NlMsgHdr>()..) else {
+            break;
+        };
         let step = (msg_len + 3) & !3;
-        let payload = &bytes[offset + size_of::<NlMsgHdr>()..offset + msg_len];
         offset = offset.saturating_add(step).min(bytes.len());
 
         if hdr.nlmsg_seq != expected_seq {
@@ -437,42 +458,42 @@ pub(crate) fn parse_netlink_frames(
         }
 
         match hdr.nlmsg_type {
-            NLMSG_NOOP => continue,
             NLMSG_DONE => {
                 done = true;
                 break;
             }
             NLMSG_ERROR => {
-                if payload.len() >= size_of::<i32>() {
-                    let err_code = i32::from_ne_bytes(payload[..4].try_into().unwrap());
-                    if err_code == 0 {
-                        ack = true;
-                        continue;
-                    }
-                    let errno = -err_code;
-                    if errno == LINUX_ENOENT {
-                        enoent = true;
-                        done = true;
-                        break;
-                    }
-                    return Err(io::Error::from_raw_os_error(errno));
+                let Some(&err_bytes) = payload.first_chunk::<4>() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Netlink 错误帧长度不足",
+                    ));
+                };
+                let err_code = i32::from_ne_bytes(err_bytes);
+                if err_code == 0 {
+                    ack = true;
+                    continue;
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Netlink 错误帧长度不足",
-                ));
+                let errno = -err_code;
+                if errno == LINUX_ENOENT {
+                    enoent = true;
+                    done = true;
+                    break;
+                }
+                return Err(io::Error::from_raw_os_error(errno));
             }
             SOCK_DIAG_BY_FAMILY => {
                 if payload.len() < size_of::<InetDiagMsg>() {
                     continue;
                 }
+                // SAFETY: 上方已校验 `payload.len() >= size_of::<InetDiagMsg>()`，采用非对齐读取。
                 let diag =
                     unsafe { std::ptr::read_unaligned(payload.as_ptr().cast::<InetDiagMsg>()) };
                 if let Some(entry) = decode_diag_msg(&diag) {
                     entries.push(entry);
                 }
             }
-            _ => continue,
+            _ => {}
         }
     }
 

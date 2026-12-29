@@ -24,7 +24,10 @@ fn disables_lan_binding_without_clearing_saved_address() {
         bind_address: "*".to_string(),
         ..ProxyListenerConfig::default()
     };
-    assert_eq!(bind_address(&settings), Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert_eq!(
+        vague_rule::proxy_config::parse_bind_address(settings.allow_lan, &settings.bind_address),
+        Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    );
     assert_eq!(system_proxy_host(&settings).unwrap(), "127.0.0.1");
     assert_eq!(settings.bind_address, "*");
 }
@@ -37,7 +40,11 @@ fn wildcard_binding_uses_loopback_system_proxy_host() {
             bind_address: address.to_string(),
             ..ProxyListenerConfig::default()
         };
-        assert!(bind_address(&settings).unwrap().is_unspecified());
+        assert!(
+            vague_rule::proxy_config::parse_bind_address(settings.allow_lan, &settings.bind_address)
+                .unwrap()
+                .is_unspecified()
+        );
         assert_eq!(system_proxy_host(&settings).unwrap(), "127.0.0.1");
     }
 }
@@ -49,7 +56,7 @@ fn rejects_invalid_listener_addresses() {
         bind_address: "proxy.local".to_string(),
         ..ProxyListenerConfig::default()
     };
-    assert!(bind_address(&settings).is_err());
+    assert!(vague_rule::proxy_config::parse_bind_address(settings.allow_lan, &settings.bind_address).is_err());
     assert!(system_proxy_host(&settings).is_err());
 }
 
@@ -182,12 +189,19 @@ async fn start_preserves_addr_in_use_error_kind() {
     let pipeline = build_test_pipeline(&dir, "rules:\n  - MATCH,DIRECT\n", RoutingMode::Direct, Arc::new(StubDomainResolver(IpAddr::V4(Ipv4Addr::LOCALHOST))), None);
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let settings = ProxyListenerConfig { allow_lan: false, port: occupied.local_addr().unwrap().port(), ..ProxyListenerConfig::default() };
-    let error = match HttpProxyServer::start(settings, pipeline.clone()).await {
-        Ok(_) => panic!("端口已被占用时应返回错误"),
-        Err(error) => error,
+    let Err(error) = HttpProxyServer::start(settings, pipeline.clone()).await else {
+        panic!("端口已被占用时应返回错误");
     };
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     drop(occupied);
     pipeline.shutdown().await;
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ipv6_fallback_predicate_rejects_permission_and_addr_in_use() {
+    assert!(!is_ipv6_unavailable(&io::Error::from(io::ErrorKind::PermissionDenied)));
+    assert!(!is_ipv6_unavailable(&io::Error::from(io::ErrorKind::AddrInUse)));
+    assert!(is_ipv6_unavailable(&io::Error::from(io::ErrorKind::Unsupported)));
+    assert!(is_ipv6_unavailable(&io::Error::from(io::ErrorKind::AddrNotAvailable)));
 }

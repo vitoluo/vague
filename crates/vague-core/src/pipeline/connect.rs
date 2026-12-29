@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::replay::TcpReplayContext;
 use super::{CorePipeline, ManagedTcpStream};
 use crate::outbound::{
     DirectConnectError, DirectOutbound, OutboundError, OutboundTarget, OutboundTcpStream,
@@ -13,7 +14,7 @@ use crate::outbound::{
 };
 use crate::probe::verify_io::ProxyVerifyGuard;
 use crate::probe::{
-    LowSpeedRegistration, LowSpeedStartMode, ProbeDetector, ProbeEvent, ProbeProtocol,
+    FlowTrafficCounter, LowSpeedRegistration, ProbeDetector, ProbeEvent, ProbeProtocol,
     ProbeTarget, ProbeTrigger, ProxyVerifyHandle, ProxyVerifyIo, extract_probe_target,
 };
 use crate::routing::{
@@ -21,9 +22,44 @@ use crate::routing::{
     TrackPolicy,
 };
 use crate::ss::tcp::TcpCloseHandle;
-use crate::tracker::{
-    CloseCallback, ConnectionMeta, InboundType, NetworkType, TrackedIo, TrafficCounter,
-};
+use crate::tracker::{CloseCallback, ConnectionMeta, InboundType, NetworkType, TrackedIo};
+
+/// 单流重放最小独立预算（5 秒），避免直连超时耗尽总预算导致无法完成重放。
+pub(crate) const REPLAY_MIN_BUDGET: Duration = Duration::from_secs(5);
+
+/// 计算单流重放截止时间：`原 deadline.max(now + 5s)`。
+pub(crate) fn compute_replay_deadline(original: Instant) -> Instant {
+    original.max(Instant::now() + REPLAY_MIN_BUDGET)
+}
+
+/// 基于原始直连决策构建临时探测代理决策。
+pub(crate) fn build_temp_probe_decision(original: &RouteDecision, probe_group: String) -> RouteDecision {
+    RouteDecision {
+        action: RouteAction::Proxy(probe_group.clone()),
+        source: MatchSource::TempProbe,
+        rule_type: "TEMP-PROBE".to_owned(),
+        rule_payload: String::new(),
+        outbound: probe_group,
+        resolved_ips: original.resolved_ips.clone(),
+        track_policy: original.track_policy,
+    }
+}
+
+/// 同步更新连接元数据为临时探测代理归属，防止并发 `close_direct_hook` 误杀。
+pub(crate) fn apply_temp_probe_meta(meta: &mut ConnectionMeta, decision: &RouteDecision) {
+    meta.outbound = decision.outbound.clone();
+    meta.rule_type = decision.rule_type.clone();
+    meta.rule_payload = decision.rule_payload.clone();
+}
+
+/// `connect_managed_tcp_for_replay` 的返回结果，透传有效截止时间与可选 TTFB 重放上下文。
+pub(crate) struct ManagedTcpOutcome {
+    pub(crate) stream: ManagedTcpStream,
+    #[allow(dead_code, reason = "供 HTTP 明文等后续路径复用有效截止时间")]
+    pub(crate) effective_deadline: Instant,
+    pub(crate) direct_probe_deadline: Option<Instant>,
+    pub(crate) replay_ctx: Option<TcpReplayContext>,
+}
 
 struct InternalTargetParts {
     domain: Option<String>,
@@ -60,6 +96,10 @@ impl CorePipeline {
                 self.inner.active_routes.clone(),
                 Arc::clone(&self.inner.domain_resolver),
             )
+            .with_ip_context(
+                Arc::clone(&self.inner.fake_ips),
+                Arc::clone(&self.inner.ip_runtime),
+            )
             .connect_tcp_with_deadline_and_cancel(target, resolved_ips, family_hint, deadline, cancel)
             .await
             .map(OutboundTcpStream::Direct)
@@ -86,6 +126,10 @@ impl CorePipeline {
                     self.inner.active_routes.clone(),
                     Arc::clone(&self.inner.domain_resolver),
                 )
+                .with_ip_context(
+                    Arc::clone(&self.inner.fake_ips),
+                    Arc::clone(&self.inner.ip_runtime),
+                )
                 .open_udp(),
             )),
             RouteAction::Proxy(target_name) => {
@@ -104,7 +148,7 @@ impl CorePipeline {
         track_policy: TrackPolicy,
         meta: ConnectionMeta,
     ) -> ManagedTcpStream {
-        self.attach_tcp_inner(stream, track_policy, meta, None)
+        self.attach_tcp_inner(stream, track_policy, meta, None, None)
     }
 
     /// 为已建立的 TCP 出站流挂载旁路追踪，并在命中 `TempProbe` 时附加代理验证守卫。
@@ -114,14 +158,14 @@ impl CorePipeline {
         decision: &RouteDecision,
         target: &OutboundTarget,
         meta: ConnectionMeta,
-        low_speed_mode: LowSpeedStartMode,
         has_early_downlink: bool,
     ) -> ManagedTcpStream {
         let verify_ctx = (decision.source == MatchSource::TempProbe)
             .then(|| extract_probe_target(target))
             .flatten()
-            .map(|probe_target| (probe_target, low_speed_mode, has_early_downlink));
-        self.attach_tcp_inner(stream, decision.track_policy, meta, verify_ctx)
+            .map(|probe_target| (probe_target, has_early_downlink));
+        let flow_counter = verify_ctx.as_ref().map(|_| FlowTrafficCounter::new());
+        self.attach_tcp_inner(stream, decision.track_policy, meta, verify_ctx, flow_counter)
     }
 
     fn attach_tcp_inner(
@@ -129,10 +173,26 @@ impl CorePipeline {
         stream: OutboundTcpStream,
         track_policy: TrackPolicy,
         mut meta: ConnectionMeta,
-        verify_ctx: Option<(ProbeTarget, LowSpeedStartMode, bool)>,
+        verify_ctx: Option<(ProbeTarget, bool)>,
+        flow_counter: Option<FlowTrafficCounter>,
     ) -> ManagedTcpStream {
         if track_policy == TrackPolicy::Untracked {
-            return ManagedTcpStream::untracked(stream);
+            let ss_close_handle = match &stream {
+                OutboundTcpStream::Direct(_) => None,
+                OutboundTcpStream::Ss(conn) => Some(conn.close_handle()),
+            };
+            let (force_close_tx, force_close_rx) = watch::channel(false);
+            let handle_pair = verify_ctx.as_ref().map(|_| ProxyVerifyHandle::new_shared());
+            let (verify_io, probe_verify) =
+                self.build_verify_io(stream, verify_ctx, handle_pair, flow_counter);
+            return ManagedTcpStream::from_parts(
+                super::ManagedOutboundIo::Untracked(verify_io),
+                None,
+                force_close_tx,
+                force_close_rx,
+                ss_close_handle,
+                probe_verify,
+            );
         }
         enrich_direct_tcp_meta(&stream, &mut meta);
         let ss_close_handle = match &stream {
@@ -148,7 +208,7 @@ impl CorePipeline {
         );
         let guard = self.inner.tracker.register(meta, Some(close_cb));
         let (verify_io, probe_verify) =
-            self.build_verify_io(stream, verify_ctx, handle_pair, guard.id(), guard.counter());
+            self.build_verify_io(stream, verify_ctx, handle_pair, flow_counter);
         let io = super::ManagedOutboundIo::Tracked(TrackedIo::new(verify_io, guard.counter()));
         ManagedTcpStream::from_parts(
             io,
@@ -163,32 +223,39 @@ impl CorePipeline {
     fn build_verify_io(
         &self,
         stream: OutboundTcpStream,
-        verify_ctx: Option<(ProbeTarget, LowSpeedStartMode, bool)>,
+        verify_ctx: Option<(ProbeTarget, bool)>,
         handle_pair: Option<(ProxyVerifyHandle, Arc<AtomicBool>)>,
-        tracker_id: u64,
-        counter: TrafficCounter,
+        flow_counter: Option<FlowTrafficCounter>,
     ) -> (ProxyVerifyIo<OutboundTcpStream>, Option<ProxyVerifyHandle>) {
-        if let Some((probe_target, low_speed_mode, has_early_downlink)) = verify_ctx
+        if let Some((probe_target, has_early_downlink)) = verify_ctx
             && let Some((verify_handle, disarmed_flag)) = handle_pair
-            && let Some(token) = self.inner.temp_probe.begin_proxy_conn(
-                &probe_target,
-                Some(tracker_id),
-                Some(counter),
-                low_speed_mode,
-            )
+            && let Some(token) = self
+                .inner
+                .temp_probe
+                .begin_proxy_conn(&probe_target, flow_counter.clone())
         {
-            let mut verify_guard =
-                ProxyVerifyGuard::with_flag(Arc::clone(&self.inner.temp_probe), token, disarmed_flag);
+            let mut verify_guard = ProxyVerifyGuard::with_flag(
+                Arc::clone(&self.inner.temp_probe),
+                token,
+                disarmed_flag,
+            );
             if has_early_downlink {
                 verify_guard.on_downlink();
             }
-            return (ProxyVerifyIo::with_guard(stream, verify_guard), Some(verify_handle));
+            let io = match flow_counter {
+                Some(counter) => ProxyVerifyIo::with_guard_and_counter(stream, verify_guard, counter),
+                None => ProxyVerifyIo::with_guard(stream, verify_guard),
+            };
+            return (io, Some(verify_handle));
         }
-        (ProxyVerifyIo::new_untracked(stream), None)
+        let io = match flow_counter {
+            Some(counter) => ProxyVerifyIo::new_with_counter(stream, counter),
+            None => ProxyVerifyIo::new_untracked(stream),
+        };
+        (io, None)
     }
 
     /// 统一 TCP 出站建连与旁路追踪门面：执行出站建连后按 `decision.track_policy` 条件包裹追踪。
-    #[allow(clippy::too_many_arguments)]
     pub async fn connect_managed_tcp(
         &self,
         decision: &RouteDecision,
@@ -198,56 +265,25 @@ impl CorePipeline {
         deadline: Instant,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<ManagedTcpStream, OutboundError> {
-        self.connect_managed_tcp_inner(
-            decision,
-            target,
-            family_hint,
-            meta,
-            deadline,
-            cancel,
-            LowSpeedStartMode::Immediate { baseline_bytes: 0 },
-        )
-        .await
+        self.connect_managed_tcp_for_replay(decision, target, family_hint, meta, deadline, cancel)
+            .await
+            .map(|outcome| outcome.stream)
     }
 
-    /// 供 HTTP 非 CONNECT 转发使用：建连时注册为延迟低速观察模式，待发送业务请求前再激活。
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn connect_managed_tcp_deferred(
+    /// 带同流重放上下文的 TCP 出站建连入口：建连失败/超时原地切 `ProbeProxy`，成功则透传 `direct_probe_deadline`。
+    pub(crate) async fn connect_managed_tcp_for_replay(
         &self,
         decision: &RouteDecision,
         target: OutboundTarget,
         family_hint: Option<IpFamily>,
-        meta: ConnectionMeta,
+        mut meta: ConnectionMeta,
         deadline: Instant,
         cancel: &mut watch::Receiver<bool>,
-    ) -> Result<ManagedTcpStream, OutboundError> {
-        self.connect_managed_tcp_inner(
-            decision,
-            target,
-            family_hint,
-            meta,
-            deadline,
-            cancel,
-            LowSpeedStartMode::Deferred,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn connect_managed_tcp_inner(
-        &self,
-        decision: &RouteDecision,
-        target: OutboundTarget,
-        family_hint: Option<IpFamily>,
-        meta: ConnectionMeta,
-        deadline: Instant,
-        cancel: &mut watch::Receiver<bool>,
-        low_speed_mode: LowSpeedStartMode,
-    ) -> Result<ManagedTcpStream, OutboundError> {
+    ) -> Result<ManagedTcpOutcome, OutboundError> {
         let eligible = self.is_tcp_probe_eligible(decision, &target, &meta);
         let is_temp_probe =
             decision.source == MatchSource::TempProbe && matches!(decision.action, RouteAction::Proxy(_));
-        let stream = self
+        let (stream, effective_decision, effective_deadline, direct_probe_deadline, replayed) = self
             .connect_raw_tcp_for_managed(
                 decision,
                 &target,
@@ -259,17 +295,47 @@ impl CorePipeline {
                 is_temp_probe,
             )
             .await?;
-        if is_temp_probe {
-            return Ok(self.attach_verified_tcp(stream, decision, &target, meta, low_speed_mode, false));
+        if is_temp_probe || replayed {
+            apply_temp_probe_meta(&mut meta, &effective_decision);
+            let managed =
+                self.attach_verified_tcp(stream, &effective_decision, &target, meta, false);
+            return Ok(ManagedTcpOutcome {
+                stream: managed,
+                effective_deadline,
+                direct_probe_deadline: None,
+                replay_ctx: None,
+            });
         }
-        let managed = self.attach_tcp_tracking(stream, decision.track_policy, meta.clone());
-        if eligible
-            && matches!(decision.action, RouteAction::Direct)
-            && decision.track_policy == TrackPolicy::Tracked
-        {
-            self.register_tcp_low_speed(&managed, &target, &meta, low_speed_mode);
+        let register_low_speed = eligible && matches!(decision.action, RouteAction::Direct);
+        let flow_counter = register_low_speed.then(FlowTrafficCounter::new);
+        let managed = self.attach_tcp_inner(
+            stream,
+            decision.track_policy,
+            meta.clone(),
+            None,
+            flow_counter.clone(),
+        );
+        if let Some(counter) = flow_counter {
+            self.register_tcp_low_speed(counter, &target, &meta);
         }
-        Ok(managed)
+        let replay_ctx = direct_probe_deadline
+            .and_then(|_| extract_probe_target(&target))
+            .map(|probe_target| TcpReplayContext {
+                pipeline: self.clone(),
+                decision: decision.clone(),
+                target,
+                family_hint,
+                inbound: inbound_kind_from_type(meta.inbound_type),
+                meta,
+                original_deadline: deadline,
+                probe_target,
+            });
+        Ok(ManagedTcpOutcome {
+            stream: managed,
+            effective_deadline,
+            direct_probe_deadline,
+            replay_ctx,
+        })
     }
 
     fn is_tcp_probe_eligible(
@@ -287,7 +353,12 @@ impl CorePipeline {
             return false;
         }
         if let Some(t) = extract_probe_target(target) {
-            let input = crate::probe::detector::match_input_from_meta(&t, meta);
+            let input = crate::probe::detector::build_match_input(
+                &t,
+                meta.destination_ip,
+                meta.process_name.as_deref(),
+                meta.process_path.as_deref(),
+            );
             if self.inner.probe.is_skipped_input(&t, &input) {
                 let inbound_str = match inbound {
                     InboundKind::Http => "HTTP",
@@ -306,7 +377,10 @@ impl CorePipeline {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+    clippy::too_many_arguments,
+    reason = "出站连接管线需显式接收目标、解析结果、协议族、超时、取消与追踪上下文"
+)]
     async fn connect_raw_tcp_for_managed(
         &self,
         decision: &RouteDecision,
@@ -317,7 +391,7 @@ impl CorePipeline {
         cancel: &mut watch::Receiver<bool>,
         eligible: bool,
         is_temp_probe: bool,
-    ) -> Result<OutboundTcpStream, OutboundError> {
+    ) -> Result<(OutboundTcpStream, RouteDecision, Instant, Option<Instant>, bool), OutboundError> {
         if eligible && matches!(decision.action, RouteAction::Direct) {
             return self
                 .connect_direct_tcp_with_probe(decision, target, family_hint, meta, deadline, cancel)
@@ -334,7 +408,7 @@ impl CorePipeline {
             )
             .await
         {
-            Ok(stream) => Ok(stream),
+            Ok(stream) => Ok((stream, decision.clone(), deadline, None, false)),
             Err(err) => {
                 if is_temp_probe
                     && is_dial_probe_failure(&err, *cancel.borrow())
@@ -355,15 +429,19 @@ impl CorePipeline {
         meta: &ConnectionMeta,
         deadline: Instant,
         cancel: &mut watch::Receiver<bool>,
-    ) -> Result<OutboundTcpStream, OutboundError> {
+    ) -> Result<(OutboundTcpStream, RouteDecision, Instant, Option<Instant>, bool), OutboundError> {
         let connect_timeout =
             Duration::from_secs(u64::from(self.inner.probe.config().connect_timeout_seconds));
         let direct = DirectOutbound::dynamic(
             self.inner.active_routes.clone(),
             Arc::clone(&self.inner.domain_resolver),
+        )
+        .with_ip_context(
+            Arc::clone(&self.inner.fake_ips),
+            Arc::clone(&self.inner.ip_runtime),
         );
         match direct
-            .connect_tcp_detailed(
+            .connect_tcp_detailed_with_deadline(
                 target.clone(),
                 &decision.resolved_ips,
                 family_hint,
@@ -373,9 +451,44 @@ impl CorePipeline {
             )
             .await
         {
-            Ok(stream) => Ok(OutboundTcpStream::Direct(stream)),
+            Ok((stream, dial_deadline)) => Ok((
+                OutboundTcpStream::Direct(stream),
+                decision.clone(),
+                deadline,
+                Some(dial_deadline),
+                false,
+            )),
             Err(err) => {
                 emit_tcp_connect_probe_if_applicable(&self.inner.probe, &err, target, meta);
+                if !matches!(err, DirectConnectError::Cancelled(_))
+                    && let Some(probe_target) = extract_probe_target(target)
+                    && self.inner.temp_probe.has_temp_route(&probe_target)
+                    && let Some(probe_group) = self.inner.temp_probe.effective_probe_group()
+                {
+                    let proxy_decision = build_temp_probe_decision(decision, probe_group);
+                    let replay_deadline = compute_replay_deadline(deadline);
+                    return match self
+                        .connect_tcp(
+                            &proxy_decision.action,
+                            target.clone(),
+                            &proxy_decision.resolved_ips,
+                            family_hint,
+                            replay_deadline,
+                            cancel,
+                        )
+                        .await
+                    {
+                        Ok(stream) => {
+                            Ok((stream, proxy_decision, replay_deadline, None, true))
+                        }
+                        Err(proxy_err) => {
+                            if is_dial_probe_failure(&proxy_err, *cancel.borrow()) {
+                                self.inner.temp_probe.on_dial_failed(&probe_target);
+                            }
+                            Err(proxy_err)
+                        }
+                    };
+                }
                 Err(OutboundError::DirectConnect(err))
             }
         }
@@ -383,30 +496,27 @@ impl CorePipeline {
 
     fn register_tcp_low_speed(
         &self,
-        managed: &ManagedTcpStream,
+        counter: FlowTrafficCounter,
         target: &OutboundTarget,
         meta: &ConnectionMeta,
-        low_speed_mode: LowSpeedStartMode,
     ) {
-        let Some(guard) = managed.guard() else {
-            return;
-        };
         let Some(probe_target) = extract_probe_target(target) else {
             return;
         };
         self.inner.probe.register_low_speed(
-            guard.id(),
             LowSpeedRegistration {
                 target: probe_target,
                 protocol: ProbeProtocol::Tcp,
-                inbound: meta.inbound_type,
+                inbound: inbound_kind_from_type(meta.inbound_type),
                 flow_id: crate::flow_log::current_flow_id(),
                 source_ip: meta.source_ip,
                 source_port: meta.source_port,
                 destination_port: target.port(),
+                dst_ip: meta.destination_ip,
+                process_name: meta.process_name.clone(),
+                process_path: meta.process_path.clone(),
             },
-            guard.counter(),
-            low_speed_mode,
+            counter,
         );
     }
 
@@ -525,8 +635,7 @@ fn emit_tcp_connect_probe_if_applicable(
         target: probe_target,
         protocol: ProbeProtocol::Tcp,
         trigger,
-        inbound: meta.inbound_type,
-        connection_id: None,
+        inbound: inbound_kind_from_type(meta.inbound_type),
         flow_id: crate::flow_log::current_flow_id(),
         destination_port: target.port(),
         source_ip: meta.source_ip,

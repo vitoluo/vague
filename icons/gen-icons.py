@@ -1,7 +1,13 @@
-
+import io
 import math
 import re
 from pathlib import Path
+
+try:
+    from PIL import Image
+    import resvg_py
+except ModuleNotFoundError as error:
+    raise SystemExit("请先安装依赖：python -m pip install resvg-py pillow") from error
 
 
 colors = {
@@ -14,6 +20,7 @@ colors = {
 canvas_size = 512
 background_size = 500
 center = canvas_size / 2
+tray_size = 64
 
 # 超椭圆背景参数（n=3，尺寸为 500×500）
 n = 3
@@ -38,11 +45,13 @@ path_d += " Z"
 earth_radius = 256 - 76
 bezier_control_x = 2 * earth_radius / 3
 
-output_dir = Path(__file__).resolve().parent.parent / "assets" / "icons"
-output_dir.mkdir(parents=True, exist_ok=True)
 
-for name, color in colors.items():
-    svg_template = f'''<svg width="{canvas_size}" height="{canvas_size}" viewBox="0 0 {canvas_size} {canvas_size}" fill="none" xmlns="http://www.w3.org/2000/svg">
+def main() -> None:
+    output_dir = Path(__file__).resolve().parent.parent / "assets" / "icons"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    for name, color in colors.items():
+        svg_template = f'''<svg width="{canvas_size}" height="{canvas_size}" viewBox="0 0 {canvas_size} {canvas_size}" fill="none" xmlns="http://www.w3.org/2000/svg">
   <!-- 黑色 n=3 超椭圆背景 -->
   <path d="{path_d}" fill="#000000"/>
 
@@ -62,8 +71,24 @@ for name, color in colors.items():
   </g>
 </svg>'''
 
-    # 移除 SVG 注释后写入生成文件
-    svg_content = re.sub(r"\s*<!--.*?-->\s*", "\n", svg_template, flags=re.DOTALL)
-    output_file = output_dir / f"{name}.svg"
-    output_file.write_text(svg_content, encoding="utf-8")
-    print(f"已生成 {output_file}，文件大小：{len(svg_content)} 字节")
+        # 移除 SVG 注释后写入生成文件
+        svg_content = re.sub(r"\s*<!--.*?-->\s*", "\n", svg_template, flags=re.DOTALL)
+        svg_file = output_dir / f"{name}.svg"
+        svg_file.write_text(svg_content, encoding="utf-8")
+        print(f"已生成 {svg_file}，文件大小：{len(svg_content)} 字节")
+
+        # 由 SVG 矢量渲染为 64×64 非预乘 RGBA8 托盘图标资产
+        png_bytes = resvg_py.svg_to_bytes(
+            svg_path=str(svg_file),
+            width=tray_size,
+            height=tray_size,
+        )
+        with Image.open(io.BytesIO(png_bytes)) as image:
+            raw = image.convert("RGBA").tobytes("raw", "RGBA")
+        rgba_file = output_dir / f"{name}.rgba"
+        rgba_file.write_bytes(raw)
+        print(f"已生成 {rgba_file}，尺寸：{tray_size}×{tray_size}，大小：{len(raw)} 字节")
+
+
+if __name__ == "__main__":
+    main()

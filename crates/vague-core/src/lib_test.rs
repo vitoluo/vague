@@ -1,9 +1,3 @@
-impl crate::tun_flow::TunSessionId {
-    pub(crate) const fn test_id(value: u64) -> Self {
-        Self(value)
-    }
-}
-
 #[test]
 fn ss_proxy_config_supports_user_psk_lookup_and_equality() {
     use std::collections::BTreeMap;

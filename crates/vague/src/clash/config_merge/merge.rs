@@ -1,10 +1,10 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
-use crate::app::config::{AppConfig, ConfigEntry};
-use crate::app::crypto;
+use crate::config::app_config::{AppConfig, ConfigEntry};
+use crate::config::crypto;
 use crate::consts::{CONFIGS_DIR, FIXED_YAML_PATH};
 
 use super::super::core::CoreError;
@@ -14,19 +14,6 @@ enum ArrayOp {
     Prepend,
     Append,
     Insert(usize),
-}
-
-// 判断键名是否为数组合并指令。
-fn is_instruction_key(key: &str) -> bool {
-    if key.ends_with("::^") || key.ends_with("::$") {
-        return true;
-    }
-    if let Some(index) = key.rfind("::") {
-        let number = &key[index + 2..];
-        !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
-    } else {
-        false
-    }
 }
 
 // 解析数组合并指令键。
@@ -87,8 +74,8 @@ pub(super) fn deep_merge(base: &mut Value, other: Value) -> Result<(), CoreError
 
     let mut instructions = Vec::new();
     for (key, value) in other_map {
-        if is_instruction_key(&key) {
-            instructions.push((key, value));
+        if let Some((target, op)) = parse_instruction(&key)? {
+            instructions.push((target, op, value));
             continue;
         }
         match base_map.get_mut(&key) {
@@ -99,40 +86,17 @@ pub(super) fn deep_merge(base: &mut Value, other: Value) -> Result<(), CoreError
         }
     }
 
-    for (instruction_key, other_array) in instructions {
-        if let Some((target, op)) = parse_instruction(&instruction_key)? {
-            match base_map.get_mut(&target) {
-                Some(target_value) => apply_array_op(target_value, op, other_array),
-                None => {
-                    let mut new_array = Value::Array(Vec::new());
-                    apply_array_op(&mut new_array, op, other_array);
-                    base_map.insert(target, new_array);
-                }
+    for (target, op, other_array) in instructions {
+        match base_map.get_mut(&target) {
+            Some(target_value) => apply_array_op(target_value, op, other_array),
+            None => {
+                let mut new_array = Value::Array(Vec::new());
+                apply_array_op(&mut new_array, op, other_array);
+                base_map.insert(target, new_array);
             }
         }
     }
     Ok(())
-}
-
-/// 返回固定配置路径；数据根目录与资源根目录分离时，固定配置仍随执行文件保存。
-fn fixed_yaml_path(root: &Path) -> Result<PathBuf, CoreError> {
-    let local_path = root.join(FIXED_YAML_PATH);
-    if local_path
-        .try_exists()
-        .map_err(|error| CoreError::Io("检查固定配置失败".into(), error))?
-    {
-        return Ok(local_path);
-    }
-
-    let executable = std::env::current_exe()
-        .map_err(|error| CoreError::Io("获取当前程序路径失败".into(), error))?;
-    let executable_root = executable.parent().ok_or_else(|| {
-        CoreError::Io(
-            "获取当前程序目录失败".into(),
-            std::io::Error::new(std::io::ErrorKind::NotFound, "可执行文件没有父目录"),
-        )
-    })?;
-    Ok(executable_root.join(FIXED_YAML_PATH))
 }
 
 // 返回按 sort 升序正序排列的已启用配置列表。
@@ -142,12 +106,12 @@ pub(super) fn sorted_enabled_configs(cfg: &AppConfig) -> Vec<&ConfigEntry> {
     configs
 }
 
-// 按配置 sort 升序正序、clash 设置和固定配置的顺序生成合并值（靠后配置覆盖靠前配置）。
+// 按配置 sort 升序正序与固定配置的顺序生成合并值（靠后配置覆盖靠前配置）。
 pub(super) fn merge_config_value(root: &Path, cfg: &AppConfig) -> Result<Value, CoreError> {
     let mut merged = Value::Object(serde_json::Map::new());
 
     for entry in sorted_enabled_configs(cfg) {
-        let safe_path = crate::app::config::safe_internal_path(root, CONFIGS_DIR, &entry.path)
+        let safe_path = crate::config::app_config::safe_internal_path(root, CONFIGS_DIR, &entry.path)
             .map_err(CoreError::Parse)?;
         let raw = fs::read_to_string(&safe_path)
             .map_err(|error| CoreError::Io("读取配置失败".into(), error))?;
@@ -158,21 +122,11 @@ pub(super) fn merge_config_value(root: &Path, cfg: &AppConfig) -> Result<Value, 
         deep_merge(&mut merged, value)?;
     }
 
-    let clash_value = serde_json::json!({
-        "log-level": cfg.settings.clash.log_level,
-        "ipv6": cfg.settings.clash.ipv6,
-    });
-    deep_merge(&mut merged, clash_value)?;
-
-    let fixed_content = fs::read_to_string(fixed_yaml_path(root)?)
+    let fixed_content = fs::read_to_string(root.join(FIXED_YAML_PATH))
         .map_err(|error| CoreError::Io("读取固定配置失败".into(), error))?;
     let fixed_value: Value = serde_saphyr::from_str(&fixed_content)
         .map_err(|_| CoreError::Parse("解析固定配置失败".into()))?;
     deep_merge(&mut merged, fixed_value)?;
-
-    if !merged.is_object() {
-        return Err(CoreError::Serialize);
-    }
     Ok(merged)
 }
 

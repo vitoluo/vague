@@ -4,15 +4,17 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use shadowsocks::net::ConnectOpts;
+use shadowsocks::config::ServerAddr;
 use shadowsocks::relay::tcprelay::ProxyClientStream;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
 use super::{
     ManagedSession, SsProxyClient, StopFuture, Target, cancellation_future, client_context,
 };
+use crate::outbound::direct::connect_nonblocking_socket_detailed;
 
 pub(crate) const TCP_PREPARATION_BUDGET: Duration = Duration::from_secs(10);
 
@@ -50,12 +52,8 @@ pub(crate) async fn connect_tcp_with_server_config(
     deadline: Instant,
     cancel: &mut watch::Receiver<bool>,
 ) -> io::Result<TcpConnection> {
-    if client.is_stopped() {
-        return Err(stopped_error());
-    }
     let target = target.shadowsocks_address()?;
     let context = client_context();
-    let connect_options = ConnectOpts::default();
     let mut client_stop = client.stopped();
     if *client_stop.borrow() || *cancel.borrow() {
         return Err(stopped_error());
@@ -63,12 +61,11 @@ pub(crate) async fn connect_tcp_with_server_config(
 
     let connect = timeout_at(
         deadline,
-        prepare_upstream(context, server_config, target, connect_options),
+        prepare_upstream(context, server_config, target, deadline, cancel),
     );
     tokio::pin!(connect);
     let upstream = tokio::select! {
         _ = client_stop.changed() => return Err(stopped_error()),
-        _ = cancel.changed() => return Err(stopped_error()),
         result = &mut connect => match result {
             Ok(result) => result?,
             Err(_) => return Err(io::Error::new(
@@ -106,12 +103,32 @@ async fn prepare_upstream(
     context: shadowsocks::context::SharedContext,
     server_config: &shadowsocks::config::ServerConfig,
     target: shadowsocks::relay::Address,
-    connect_options: ConnectOpts,
-) -> io::Result<ProxyClientStream<shadowsocks::net::TcpStream>> {
-    let mut upstream =
-        ProxyClientStream::connect_with_opts(context, server_config, target, &connect_options)
-            .await
-            .map_err(|error| sanitized_io_error(error.kind(), "连接SS代理失败"))?;
+    deadline: Instant,
+    cancel: &mut watch::Receiver<bool>,
+) -> io::Result<ProxyClientStream<TcpStream>> {
+    let destination = match server_config.addr() {
+        ServerAddr::SocketAddr(addr) => *addr,
+        ServerAddr::DomainName(..) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SS 代理端点必须为 SocketAddr",
+            ));
+        }
+    };
+    let domain = if destination.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+        .map_err(|error| io::Error::new(error.kind(), format!("创建SS上游套接字失败：{error}")))?;
+    let tcp_stream = connect_nonblocking_socket_detailed(socket, destination, deadline, cancel)
+        .await
+        .map_err(|error| {
+            let error = error.into_io_error();
+            io::Error::new(error.kind(), format!("连接SS代理失败：{error}"))
+        })?;
+    let mut upstream = ProxyClientStream::from_stream(context, tcp_stream, server_config, target);
 
     submit_target_handshake(&mut upstream).await?;
     Ok(upstream)
@@ -122,11 +139,11 @@ async fn submit_target_handshake(upstream: &mut (impl AsyncWrite + Unpin)) -> io
     upstream
         .write(&[])
         .await
-        .map_err(|error| sanitized_io_error(error.kind(), "提交SS目标失败"))?;
+        .map_err(|error| io::Error::new(error.kind(), format!("提交SS目标失败：{error}")))?;
     upstream
         .flush()
         .await
-        .map_err(|error| sanitized_io_error(error.kind(), "刷新SS目标失败"))
+        .map_err(|error| io::Error::new(error.kind(), format!("刷新SS目标失败：{error}")))
 }
 
 trait TcpIo: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
@@ -147,7 +164,7 @@ impl TcpSession {
         self.stop.send_replace(true);
         self.stream
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
     }
 
@@ -158,7 +175,7 @@ impl TcpSession {
         let mut stream = self
             .stream
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(stream) = stream.as_mut() else {
             return Poll::Ready(Err(stopped_error()));
         };
@@ -200,7 +217,7 @@ impl TcpConnection {
     }
 
     /// 立即关闭SS流。
-    pub async fn close(self) -> io::Result<()> {
+    pub fn close(self) -> io::Result<()> {
         self.state.stop();
         Ok(())
     }
@@ -270,10 +287,6 @@ impl AsyncWrite for TcpConnection {
         this.state
             .poll_io(|stream| Pin::new(stream).poll_shutdown(context))
     }
-}
-
-fn sanitized_io_error(kind: io::ErrorKind, message: &'static str) -> io::Error {
-    io::Error::new(kind, message)
 }
 
 fn stopped_error() -> io::Error {

@@ -2,14 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::app::config;
+use crate::config::app_config as config;
 
 use super::discovery::{allocate_core_ports, prepare_runtime_candidate};
 use super::guards::{StartOperation, StartOperationGuard, StopRequestGuard, revoke_process_owner};
 use super::snapshot::{
-    MANAGED_SESSION, OPERATION_ID, START_OPERATION, STOP_EPOCH, STOP_REQUESTS, generation,
-    lifecycle_sequence, lifecycle_wake, lock_operation, lock_operation_unless_stopping,
-    publish_runtime_snapshot,
+    STOP_EPOCH, STOP_REQUESTS, SUPERVISOR_STATE, generation,
+    lifecycle_lock, lifecycle_wake, lock_lifecycle_unless_stopping, publish_runtime_snapshot,
 };
 use super::spawn::run_candidate;
 use super::types::CoreError;
@@ -37,7 +36,7 @@ pub fn stop_core() -> Result<(), CoreError> {
 
 pub(crate) async fn start_core_supervised(root: PathBuf) -> Result<(), CoreError> {
     let stop_epoch = STOP_EPOCH.load(Ordering::SeqCst);
-    let (_sequence, _operation) = acquire_lifecycle_operation(stop_epoch).await?;
+    let _lifecycle = acquire_lifecycle_operation(stop_epoch).await?;
     start_core_with_config_locked(root, config::get(), stop_epoch).await
 }
 
@@ -46,14 +45,12 @@ pub(super) async fn start_core_with_config_locked(
     cfg: config::AppConfig,
     stop_epoch: u64,
 ) -> Result<(), CoreError> {
-    ensure_stop_epoch(stop_epoch)?;
     reap_abandoned_start_operation().await?;
     ensure_stop_epoch(stop_epoch)?;
-    let id = OPERATION_ID.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    let operation = StartOperation::new(id, stop_epoch);
+    let operation = StartOperation::new(stop_epoch);
     {
-        let mut current = START_OPERATION.lock().map_err(|_| CoreError::Lock)?;
-        *current = Some(operation.clone());
+        let mut state = SUPERVISOR_STATE.lock().map_err(|_| CoreError::Lock)?;
+        state.start_operation = Some(operation.clone());
     }
     if STOP_REQUESTS.load(Ordering::Acquire) != 0 {
         operation.cancel();
@@ -83,9 +80,10 @@ pub(super) fn ensure_stop_epoch(stop_epoch: u64) -> Result<(), CoreError> {
 }
 
 pub(super) async fn reap_abandoned_start_operation() -> Result<(), CoreError> {
-    let abandoned = START_OPERATION
+    let abandoned = SUPERVISOR_STATE
         .lock()
         .map_err(|_| CoreError::Lock)?
+        .start_operation
         .as_ref()
         .filter(|operation| *operation.done.borrow())
         .cloned();
@@ -122,13 +120,7 @@ async fn stop_start_operation_owner(operation: &Arc<StartOperation>) -> Result<(
         if let Err(error) = process.stop_and_join().await {
             errors.push(error.to_string());
         }
-        if let Ok(mut current) = MANAGED_SESSION.lock()
-            && current
-                .as_ref()
-                .is_some_and(|session| Arc::ptr_eq(&session.identity, &process.identity))
-        {
-            current.take();
-        }
+        super::snapshot::clear_managed_session_for(&process.identity);
     }
     if errors.is_empty() {
         Ok(())
@@ -138,52 +130,31 @@ async fn stop_start_operation_owner(operation: &Arc<StartOperation>) -> Result<(
 }
 
 pub(super) fn clear_start_operation(operation: &Arc<StartOperation>) {
-    if let Ok(mut current) = START_OPERATION.lock()
-        && current
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, operation))
+    let mut state = SUPERVISOR_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state
+        .start_operation
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(active, operation))
     {
-        *current = None;
+        state.start_operation = None;
     }
 }
 
-async fn acquire_lifecycle_sequence() -> tokio::sync::OwnedMutexGuard<()> {
-    loop {
-        let sequence = lifecycle_sequence().lock_owned().await;
-        if STOP_REQUESTS.load(Ordering::Acquire) == 0 {
-            return sequence;
-        }
-        drop(sequence);
-        lifecycle_wake().notified().await;
-    }
-}
-
-async fn acquire_lifecycle_sequence_for_start(
-    stop_epoch: u64,
-) -> Result<tokio::sync::OwnedMutexGuard<()>, CoreError> {
-    ensure_stop_epoch(stop_epoch)?;
-    let sequence = acquire_lifecycle_sequence().await;
-    if let Err(error) = ensure_stop_epoch(stop_epoch) {
-        drop(sequence);
-        return Err(error);
-    }
-    Ok(sequence)
-}
-
-/// 生命周期入口统一按序取得两个异步锁；stop epoch阻止旧请求在停机后迟到。
+/// 生命周期入口统一获取单一异步锁；stop epoch阻止旧请求在停机后迟到。
 pub(super) async fn acquire_lifecycle_operation(
     stop_epoch: u64,
-) -> Result<
-    (
-        tokio::sync::OwnedMutexGuard<()>,
-        tokio::sync::OwnedMutexGuard<()>,
-    ),
-    CoreError,
-> {
-    let sequence = acquire_lifecycle_sequence_for_start(stop_epoch).await?;
-    let operation = lock_operation_unless_stopping(stop_epoch).await?;
-    ensure_stop_epoch(stop_epoch)?;
-    Ok((sequence, operation))
+) -> Result<tokio::sync::OwnedMutexGuard<()>, CoreError> {
+    loop {
+        let guard = lock_lifecycle_unless_stopping(stop_epoch).await?;
+        if STOP_REQUESTS.load(Ordering::Acquire) == 0 {
+            ensure_stop_epoch(stop_epoch)?;
+            return Ok(guard);
+        }
+        drop(guard);
+        lifecycle_wake().notified().await;
+    }
 }
 
 async fn run_start_operation(
@@ -208,8 +179,9 @@ async fn run_start_operation(
         crate::event::publish_core_state(false, generation(), 0);
         return Ok(());
     }
-    let ports = allocate_core_ports()?;
-    let candidate = Arc::new(prepare_runtime_candidate(root, cfg, ports)?);
+    let reserved = allocate_core_ports()?;
+    let candidate = Arc::new(prepare_runtime_candidate(root, cfg, reserved.ports)?);
+    drop(reserved);
     run_candidate(root, candidate, operation, deadline).await
 }
 
@@ -225,9 +197,10 @@ pub(super) fn ensure_not_cancelled(operation: &StartOperation) -> Result<(), Cor
 }
 
 pub(super) async fn stop_managed_session() -> Result<(), CoreError> {
-    let session = MANAGED_SESSION
+    let session = SUPERVISOR_STATE
         .lock()
         .map_err(|_| CoreError::Lock)?
+        .session
         .as_ref()
         .map(|session| (session.process.clone(), session.identity.clone()));
     let Some((process, identity)) = session else {
@@ -247,10 +220,11 @@ pub(crate) async fn stop_core_supervised() -> Result<(), CoreError> {
     request_managed_process_stop();
     let mut errors = Vec::new();
 
-    let active = START_OPERATION
+    let active = SUPERVISOR_STATE
         .lock()
-        .ok()
-        .and_then(|current| current.clone());
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .start_operation
+        .clone();
     if let Some(active) = active {
         active.cancel();
         let mut done = active.done.subscribe();
@@ -265,8 +239,7 @@ pub(crate) async fn stop_core_supervised() -> Result<(), CoreError> {
         clear_start_operation(&active);
     }
 
-    let _sequence = lifecycle_sequence().lock_owned().await;
-    let _operation = lock_operation().await;
+    let lifecycle = lifecycle_lock().lock_owned().await;
     if let Err(error) = crate::clash::stream::reset().await {
         errors.push(error.to_string());
     }
@@ -274,7 +247,7 @@ pub(crate) async fn stop_core_supervised() -> Result<(), CoreError> {
         errors.push(error.to_string());
     }
     crate::event::publish_core_state(false, generation(), 0);
-    drop(_sequence);
+    drop(lifecycle);
 
     stop_guard.finish();
     if errors.is_empty() {
@@ -285,9 +258,10 @@ pub(crate) async fn stop_core_supervised() -> Result<(), CoreError> {
 }
 
 fn request_managed_process_stop() {
-    if let Ok(session) = MANAGED_SESSION.lock()
-        && let Some(session) = session.as_ref()
-    {
+    let state = SUPERVISOR_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(session) = state.session.as_ref() {
         session.identity.mark_dead();
         session.process.cancel.send_replace(true);
     }

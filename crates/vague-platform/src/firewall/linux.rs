@@ -1,4 +1,4 @@
-use std::{borrow::Cow, io};
+use std::{borrow::Cow, io, os::fd::AsRawFd};
 
 use nftables::batch::Batch;
 use nftables::expr::{Expression, Meta, MetaKey, NamedExpression, Payload, PayloadField};
@@ -7,7 +7,8 @@ use nftables::schema::{Chain, NfListObject, Nftables, Rule, Table};
 use nftables::stmt::{Match, NAT, NATFamily, Operator, Statement};
 use nftables::types::{NfChainType, NfFamily, NfHook};
 
-const MAX_INTERFACE_NAME_LENGTH: usize = 15;
+/// Linux 固定 DNS 出站 socket 的放行 fwmark，供 nftables `nat output` 精确跳过 DNAT。
+pub const DNS_BYPASS_MARK: u32 = 0x5641_4745;
 
 /// Linux nftables 输出 NAT 表参数。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,9 +17,28 @@ pub struct LinuxFirewallConfig {
     pub chain_name: String,
     pub comment_prefix: String,
     pub allow_interfaces: Vec<String>,
+    pub bypass_mark: Option<u32>,
     pub port: u16,
     pub v4_target: String,
-    pub v6_target: String,
+    pub v6_target: Option<String>,
+}
+
+/// 为当前 socket 设置 Linux `SO_MARK`，使匹配的 DNS 防泄漏规则放行该出站流量。
+pub fn set_socket_mark(socket: &socket2::Socket, mark: u32) -> io::Result<()> {
+    // SAFETY: `socket` 为有效 fd，`mark` 为栈上有效的 `u32` 值且长度与 `libc::c_uint` 一致。
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&raw const mark).cast(),
+            size_of_val(&mark) as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// 持有当前实例创建的 nftables 表。
@@ -29,7 +49,6 @@ pub struct LinuxFirewall {
 
 impl LinuxFirewall {
     pub fn install(config: LinuxFirewallConfig) -> io::Result<Self> {
-        validate_config(&config)?;
         helper::apply_ruleset(&ruleset(&config))
             .map_err(|error| nft_error("创建 nftables 规则失败", error))?;
         Ok(Self {
@@ -61,29 +80,6 @@ impl Drop for LinuxFirewall {
     }
 }
 
-fn validate_config(config: &LinuxFirewallConfig) -> io::Result<()> {
-    if config.table_name.is_empty()
-        || config.chain_name.is_empty()
-        || config.comment_prefix.is_empty()
-        || config.port == 0
-        || config.v4_target.parse::<std::net::Ipv4Addr>().is_err()
-        || config.v6_target.parse::<std::net::Ipv6Addr>().is_err()
-        || config.allow_interfaces.iter().any(|name| {
-            name.is_empty()
-                || name.len() > MAX_INTERFACE_NAME_LENGTH
-                || name.contains('\0')
-                || name.contains('*')
-                || name.contains('@')
-        })
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "nftables 参数无效",
-        ));
-    }
-    Ok(())
-}
-
 fn ruleset(config: &LinuxFirewallConfig) -> Nftables<'static> {
     let mut batch = Batch::new();
     batch.add(table(&config.table_name));
@@ -102,6 +98,19 @@ fn ruleset(config: &LinuxFirewallConfig) -> Nftables<'static> {
         policy: None,
     }));
 
+    if let Some(mark) = config.bypass_mark {
+        batch.add(NfListObject::Rule(rule(
+            &config.table_name,
+            &config.chain_name,
+            &config.comment_prefix,
+            "allow-mark",
+            vec![
+                match_statement(meta(MetaKey::Mark), Expression::Number(mark)),
+                Statement::Accept(None),
+            ],
+        )));
+    }
+
     for (index, interface) in config.allow_interfaces.iter().enumerate() {
         batch.add(NfListObject::Rule(rule(
             &config.table_name,
@@ -119,10 +128,11 @@ fn ruleset(config: &LinuxFirewallConfig) -> Nftables<'static> {
     }
 
     for protocol in ["tcp", "udp"] {
-        for (family, target, nat_family) in [
-            ("ipv4", config.v4_target.as_str(), NATFamily::IP),
-            ("ipv6", config.v6_target.as_str(), NATFamily::IP6),
-        ] {
+        let mut targets = vec![("ipv4", config.v4_target.as_str(), NATFamily::IP)];
+        if let Some(v6_target) = config.v6_target.as_deref() {
+            targets.push(("ipv6", v6_target, NATFamily::IP6));
+        }
+        for (family, target, nat_family) in targets {
             batch.add(NfListObject::Rule(rule(
                 &config.table_name,
                 &config.chain_name,

@@ -14,21 +14,17 @@ use super::config_merge::SensitiveString;
 mod model {
     use serde::Deserialize;
 
-    #[allow(dead_code)]
     #[derive(Debug, Clone, Deserialize)]
     pub struct Version {
         pub meta: bool,
         pub version: String,
     }
 
-    #[allow(dead_code)]
     #[derive(Debug, Clone, Deserialize)]
     pub struct ProxyHistory {
-        pub time: String,
         pub delay: u16,
     }
 
-    #[allow(dead_code)]
     #[derive(Debug, Clone, Deserialize)]
     pub struct ProxyEntry {
         pub name: String,
@@ -50,30 +46,6 @@ mod model {
         pub proxies: std::collections::HashMap<String, ProxyEntry>,
     }
 
-    #[allow(dead_code)]
-    #[derive(Debug, Clone, Deserialize)]
-    pub struct Configs {
-        #[serde(default)]
-        pub mode: String,
-        #[serde(rename = "log-level", default)]
-        pub log_level: String,
-        #[serde(rename = "allow-lan", default)]
-        pub allow_lan: bool,
-        #[serde(default)]
-        pub ipv6: bool,
-        #[serde(default)]
-        pub port: u16,
-        #[serde(rename = "socks-port", default)]
-        pub socks_port: u16,
-        #[serde(rename = "mixed-port", default)]
-        pub mixed_port: u16,
-        #[serde(rename = "bind-address", default)]
-        pub bind_address: String,
-        #[serde(default)]
-        pub tun: Option<serde_json::Value>,
-    }
-
-    #[allow(dead_code)]
     #[derive(Debug, Clone, Deserialize, Default)]
     pub struct MemorySnapshot {
         #[serde(default)]
@@ -97,7 +69,6 @@ pub enum ApiError {
     Http(http_client::Error),
     NoSession,
     StaleSnapshot,
-    EmptyConfigPayload,
 }
 
 impl std::fmt::Display for ApiError {
@@ -107,7 +78,6 @@ impl std::fmt::Display for ApiError {
             ApiError::Http(error) => write!(f, "{error}"),
             ApiError::NoSession => write!(f, "核心会话未建立（未启动或无端口）"),
             ApiError::StaleSnapshot => write!(f, "核心配置已变化，当前响应已失效"),
-            ApiError::EmptyConfigPayload => write!(f, "拒绝发送空核心配置"),
         }
     }
 }
@@ -119,7 +89,6 @@ const UPGRADE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) struct ControllerClient {
     endpoint: SocketAddr,
-    secret: SensitiveString,
     authorization: Arc<str>,
 }
 
@@ -128,17 +97,8 @@ impl ControllerClient {
         let authorization = Arc::from(format!("Bearer {}", secret.expose()));
         Self {
             endpoint,
-            secret,
             authorization,
         }
-    }
-
-    pub(crate) fn endpoint(&self) -> SocketAddr {
-        self.endpoint
-    }
-
-    pub(crate) fn secret_for_ui(&self) -> &str {
-        self.secret.expose()
     }
 
     pub(crate) fn authorization(&self) -> &str {
@@ -164,25 +124,11 @@ impl ControllerClient {
         .map_err(ApiError::Http)
     }
 
-    pub(crate) async fn get_configs(&self, timeout: Duration) -> Result<Configs, ApiError> {
-        http_client::get_json(
-            &self.http_url("/configs"),
-            Some(self.authorization()),
-            None,
-            timeout,
-        )
-        .await
-        .map_err(ApiError::Http)
-    }
-
     pub(crate) async fn put_config_payload(
         &self,
         payload: &str,
         timeout: Duration,
     ) -> Result<(), ApiError> {
-        if payload.trim().is_empty() {
-            return Err(ApiError::EmptyConfigPayload);
-        }
         let body = serde_json::json!({ "path": "", "payload": payload });
         http_client::request_status(
             http::Method::PUT,
@@ -283,6 +229,15 @@ fn controller() -> Result<Controller, ApiError> {
     Ok(Controller { lease })
 }
 
+fn hex_digit(nibble: u8) -> char {
+    let value = nibble & 0x0f;
+    if value < 10 {
+        char::from(b'0' + value)
+    } else {
+        char::from(b'A' + (value - 10))
+    }
+}
+
 /// 将字符串编码为 RFC3986 URL 路径段。
 fn encode_path_segment(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
@@ -291,8 +246,8 @@ fn encode_path_segment(value: &str) -> String {
             encoded.push(*byte as char);
         } else {
             encoded.push('%');
-            encoded.push(char::from(b"0123456789ABCDEF"[(byte >> 4) as usize]));
-            encoded.push(char::from(b"0123456789ABCDEF"[(byte & 0x0f) as usize]));
+            encoded.push(hex_digit(byte >> 4));
+            encoded.push(hex_digit(*byte));
         }
     }
     encoded

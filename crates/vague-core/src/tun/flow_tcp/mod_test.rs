@@ -14,7 +14,7 @@ use super::test_support::{
 use super::*;
 use crate::dns::{DnsResolver, FakeIpManager, TcpDnsClassifier, TcpDnsProbe};
 use crate::routing::{MatchSource, RouteAction, RouteDecision, TrackPolicy};
-use crate::tracker::{ConnectionTracker, InboundType};
+use crate::tracker::ConnectionTracker;
 
 fn excluded_tcp_decision(
     source: SocketAddr,
@@ -59,7 +59,7 @@ async fn excluded_dns_looking_tcp_flow_uses_direct_outbound_before_dns_or_ss() {
         socket.write_all(b"ok").await.unwrap();
         socket.shutdown().await.unwrap();
     });
-    let forward_task = tokio::spawn(async move { forward_tcp_with(Box::new(client_stream), session, &ops).await });
+    let forward_task = tokio::spawn(async move { forward_tcp_with(Box::new(client_stream), 1, session, &ops).await });
     client_peer.write_all(b"\x00\x05hi").await.unwrap();
     client_peer.shutdown().await.unwrap();
     let mut reply = Vec::new();
@@ -93,7 +93,7 @@ async fn address_exclusion_tcp_flow_still_tracks_connection_and_traffic() {
         socket.write_all(b"pong").await.unwrap();
         socket.shutdown().await.unwrap();
     });
-    let forward_task = tokio::spawn(async move { forward_tcp_with(Box::new(client_stream), session, &ops).await });
+    let forward_task = tokio::spawn(async move { forward_tcp_with(Box::new(client_stream), 1, session, &ops).await });
     client_peer.write_all(b"ping").await.unwrap();
     client_peer.shutdown().await.unwrap();
     let mut reply = Vec::new();
@@ -126,7 +126,7 @@ async fn reject_and_reject_drop_do_not_contact_outbound_or_tracker() {
         let ops = StubTcpOps::new(decision, Arc::clone(&tracker), None);
         let (_stop, session) = test_tcp_session();
 
-        let report = forward_tcp_with(Box::new(client_stream), session, &ops).await;
+        let report = forward_tcp_with(Box::new(client_stream), 2, session, &ops).await;
         assert_eq!((report.path, report.close_reason), (TcpFlowPath::Rejected, TcpCloseReason::Rejected));
         assert_eq!(ops.connect_attempts.load(Ordering::Relaxed), 0);
         assert!(tracker.snapshot().connections.is_empty());
@@ -180,7 +180,7 @@ async fn tcp_dns_session_does_not_bypass_global_traffic_tracker() {
     });
     let mut classifier = TcpDnsClassifier::new();
     while matches!(classifier.read_next(&mut server_end).await.unwrap(), TcpDnsProbe::NeedMore) {}
-    classifier.into_dns_session().unwrap().serve_for_session(&mut server_end, &resolver, TunSessionId::test_id(99)).await.unwrap();
+    classifier.into_dns_session().unwrap().serve_for_flow(&mut server_end, &resolver, 99).await.unwrap();
     drop(server_end);
     client_task.await.unwrap();
     server_task.await.unwrap();
@@ -199,11 +199,11 @@ async fn tun_tcp_direct_dial_failure_emits_probe_event() {
     let (client_stream, mut client_peer) = MemoryTcpFlow::new("198.18.0.1:54100".parse().unwrap(), dst, 1024);
     client_peer.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
     let (_stop, session) = test_tcp_session();
-    let ops = ProductionTcpFlowOperations { pipeline: &pipeline, resolver: pipeline.dns(), session_id: session.id() };
-    let report = forward_tcp_with(Box::new(client_stream), session, &ops).await;
+    let ops = ProductionTcpFlowOperations { pipeline: &pipeline, resolver: pipeline.dns(), flow_id: 3 };
+    let report = forward_tcp_with(Box::new(client_stream), 3, session, &ops).await;
     assert_eq!(report.close_reason, TcpCloseReason::PreparationFailed);
     let event = rx.try_recv().unwrap();
-    assert_eq!((event.inbound, event.protocol, event.connection_id, event.destination_port), (InboundType::Tun, crate::probe::ProbeProtocol::Tcp, None, dst.port()));
+    assert_eq!((event.inbound, event.protocol, event.destination_port), (crate::routing::InboundKind::Tun, crate::probe::ProbeProtocol::Tcp, dst.port()));
     pipeline.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

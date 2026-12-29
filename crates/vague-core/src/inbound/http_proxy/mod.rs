@@ -18,8 +18,8 @@ use crate::ProxyListenerConfig;
 use crate::pipeline::CorePipeline;
 
 mod body;
+mod origin;
 mod parse;
-mod pool;
 mod session;
 mod tunnel;
 
@@ -28,32 +28,37 @@ pub use body::SessionBody;
 pub(crate) use session::serve_io_with_options;
 pub use session::{serve, serve_with_tls_config};
 
-static NEXT_PROXY_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CLIENT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_proxy_session_id() -> u64 {
-    NEXT_PROXY_SESSION_ID.fetch_add(1, Ordering::Relaxed).max(1)
+fn next_client_conn_id() -> u64 {
+    NEXT_CLIENT_CONN_ID.fetch_add(1, Ordering::Relaxed).max(1)
 }
 
-fn bind_address(settings: &ProxyListenerConfig) -> Result<IpAddr, String> {
-    if !settings.allow_lan {
-        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    }
-    let address = settings.bind_address.trim();
-    if address == "*" {
-        return Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    }
-    address
-        .parse::<IpAddr>()
-        .map_err(|error| format!("监听地址无效：{error}"))
-}
+pub use vague_rule::proxy_config::system_proxy_host;
 
-/// 返回代理监听地址对应的系统代理主机。
-pub fn system_proxy_host(settings: &ProxyListenerConfig) -> Result<String, String> {
-    let address = bind_address(settings)?;
-    if address.is_unspecified() {
-        Ok(Ipv4Addr::LOCALHOST.to_string())
-    } else {
-        Ok(address.to_string())
+fn is_ipv6_unavailable(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(
+                libc::EAFNOSUPPORT
+                    | libc::EPROTONOSUPPORT
+                    | libc::EADDRNOTAVAIL
+                    | libc::ENOPROTOOPT
+            )
+        )
+    }
+    #[cfg(windows)]
+    {
+        // WSAEAFNOSUPPORT / WSAEPROTONOSUPPORT / WSAEADDRNOTAVAIL / WSAENOPROTOOPT
+        matches!(error.raw_os_error(), Some(10047 | 10043 | 10049 | 10042))
     }
 }
 
@@ -63,14 +68,23 @@ async fn bind_tcp(address: IpAddr, port: u16) -> io::Result<Vec<TcpListener>> {
             .await
             .map(|listener| vec![listener]);
     }
-    let v6 = TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(
+    let mut listeners = Vec::with_capacity(2);
+    match TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(
         Ipv6Addr::UNSPECIFIED,
         port,
         0,
         0,
     )))
-    .await?;
-    let mut listeners = vec![v6];
+    .await
+    {
+        Ok(v6) => listeners.push(v6),
+        Err(error) if !address.is_ipv6() && is_ipv6_unavailable(&error) => {
+            crate::log::warning(format_args!(
+                "HTTP 代理 IPv6 监听不可用，回退纯 IPv4：{error}"
+            ));
+        }
+        Err(error) => return Err(error),
+    }
     match TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(
         Ipv4Addr::UNSPECIFIED,
         port,
@@ -78,7 +92,7 @@ async fn bind_tcp(address: IpAddr, port: u16) -> io::Result<Vec<TcpListener>> {
     .await
     {
         Ok(v4) => listeners.push(v4),
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse && !listeners.is_empty() => {}
         Err(error) => return Err(error),
     }
     Ok(listeners)
@@ -98,7 +112,7 @@ impl HttpProxyStopHandle {
         let handles = self
             .abort_handles
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for handle in handles.iter() {
             handle.abort();
         }
@@ -118,16 +132,11 @@ pub struct HttpProxyServer {
 }
 
 impl HttpProxyServer {
-    /// 启动 HTTP/HTTPS CONNECT 代理监听服务器。
+    /// 启动 HTTP/HTTPS CONNECT 代理监听服务器（端口与绑定地址由 `validate_proxy_config` 统一校验）。
     pub async fn start(settings: ProxyListenerConfig, pipeline: CorePipeline) -> io::Result<Self> {
-        if settings.port == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "代理监听端口必须在 1 到 65535 之间",
-            ));
-        }
-        let address = bind_address(&settings)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let address =
+            vague_rule::proxy_config::parse_bind_address(settings.allow_lan, &settings.bind_address)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let tcp_listeners = bind_tcp(address, settings.port).await?;
         let local_addrs = collect_local_addrs(&tcp_listeners)?;
         let (shutdown, _) = watch::channel(false);
@@ -253,17 +262,17 @@ fn spawn_client_session(
     sessions: &mut JoinSet<(u64, Result<(), String>)>,
     session_ids: &mut HashMap<Id, u64>,
 ) {
-    let session_id = next_proxy_session_id();
+    let client_conn_id = next_client_conn_id();
     let task_id = sessions.spawn(async move {
         if *stop.borrow() {
-            return (session_id, Ok(()));
+            return (client_conn_id, Ok(()));
         }
         let result = serve(stream, stop, pipeline)
             .await
             .map_err(|error| error.to_string());
-        (session_id, result)
+        (client_conn_id, result)
     });
-    session_ids.insert(task_id.id(), session_id);
+    session_ids.insert(task_id.id(), client_conn_id);
 }
 
 type ListenerSessionResult = Result<(Id, (u64, Result<(), String>)), tokio::task::JoinError>;
@@ -274,24 +283,24 @@ fn collect_session_result(
     first_error: &mut Option<String>,
     session_ids: &mut HashMap<Id, u64>,
 ) {
-    let (session_id, error) = match result {
-        Ok((task_id, (session_id, result))) => {
+    let (client_conn_id, error) = match result {
+        Ok((task_id, (client_conn_id, result))) => {
             session_ids.remove(&task_id);
             let Err(error) = result else {
                 return;
             };
-            (session_id, error)
+            (client_conn_id, error)
         }
         Err(error) => {
-            let session_id = session_ids.remove(&error.id()).unwrap_or_default();
-            (session_id, format!("代理客户端会话任务异常结束：{error}"))
+            let client_conn_id = session_ids.remove(&error.id()).unwrap_or_default();
+            (client_conn_id, format!("代理客户端会话任务异常结束：{error}"))
         }
     };
     if stopping {
         first_error.get_or_insert(error.clone());
     }
     crate::log::error(format_args!(
-        "代理客户端会话收束 session=proxy-{session_id}：{error}"
+        "代理客户端会话收束 client_conn={client_conn_id}：{error}"
     ));
 }
 

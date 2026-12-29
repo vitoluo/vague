@@ -12,7 +12,7 @@ fn proxy_bypass_string_uses_empty_sentinel_and_trims_entries() {
     assert_eq!(
         proxy_bypass_string(&[
             " localhost ".to_owned(),
-            "".to_owned(),
+            String::new(),
             " example.com ".to_owned()
         ]),
         "localhost,example.com"

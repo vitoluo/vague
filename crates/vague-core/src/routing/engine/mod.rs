@@ -43,6 +43,7 @@ pub struct RoutingPaths {
     pub geosite_dat: PathBuf,
     pub geoip_dat: PathBuf,
     pub probe_config_yaml: PathBuf,
+    pub proxy_config_yaml: PathBuf,
     pub skip_probe_auto_yaml: PathBuf,
     pub probe_yaml: PathBuf,
 }
@@ -54,34 +55,18 @@ impl RoutingPaths {
         Self {
             rule_yaml: data_dir.join("rule.yaml"),
             ruleset_dir: data_dir.join("ruleset"),
-            geosite_dat: data_dir.join("runtime").join("geosite.dat"),
-            geoip_dat: data_dir.join("runtime").join("geoip.dat"),
+            geosite_dat: data_dir.join("geodata").join("geosite.dat"),
+            geoip_dat: data_dir.join("geodata").join("geoip.dat"),
             probe_config_yaml: data_dir.join("probe-config.yaml"),
+            proxy_config_yaml: data_dir.join("proxy-config.yaml"),
             skip_probe_auto_yaml: data_dir.join("skip-probe-auto.yaml"),
-            probe_yaml: data_dir.join("probe.yaml"),
+            probe_yaml: data_dir.join("ruleset").join("probe.yaml"),
         }
     }
 }
 
-/// 路由运行模式。
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum RoutingMode {
-    #[default]
-    Rule = 0,
-    Global = 1,
-    Direct = 2,
-}
-
-impl RoutingMode {
-    fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Self::Global,
-            2 => Self::Direct,
-            _ => Self::Rule,
-        }
-    }
-}
+pub use vague_ipc::RuleSnapshotEntry;
+pub use vague_rule::RoutingMode;
 
 /// 请求进入核心的入站来源类别。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -185,16 +170,6 @@ pub enum ReloadTarget {
     GeoData { force: bool },
 }
 
-/// 当前已加载规则列表快照单条记录。
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct RuleSnapshotEntry {
-    pub index: usize,
-    pub rule_type: String,
-    pub payload: String,
-    pub outbound: String,
-    pub size: i64,
-}
-
 pub(super) struct CachedRuleSet {
     pub(super) compiled: Arc<CompiledRuleSet>,
     pub(super) geodata_dependent_parsed: Option<Arc<ParsedRuleSet>>,
@@ -202,8 +177,8 @@ pub(super) struct CachedRuleSet {
 
 pub(super) struct CompiledRouting {
     pub(super) parsed_config: Arc<ParsedRuleConfig>,
-    pub(super) rule_geosites: Arc<Vec<GeoSiteQuery>>,
-    pub(super) rule_geoips: Arc<Vec<String>>,
+    pub(super) rule_geosites: Arc<[GeoSiteQuery]>,
+    pub(super) rule_geoips: Arc<[String]>,
     pub(super) rulesets: HashMap<String, Arc<CachedRuleSet>>,
     pub(super) compiled_rules: Vec<Arc<CompiledRule>>,
     pub(super) snapshot: Vec<RuleSnapshotEntry>,
@@ -213,8 +188,8 @@ impl CompiledRouting {
     fn empty() -> Self {
         Self {
             parsed_config: Arc::new(ParsedRuleConfig::default()),
-            rule_geosites: Arc::new(Vec::new()),
-            rule_geoips: Arc::new(Vec::new()),
+            rule_geosites: Arc::from([]),
+            rule_geoips: Arc::from([]),
             rulesets: HashMap::new(),
             compiled_rules: Vec::new(),
             snapshot: Vec::new(),
@@ -274,12 +249,108 @@ impl RoutingEngine {
             .inner
             .reload_lock
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match target {
             ReloadTarget::All => self.reload_all_locked(),
             ReloadTarget::RuleSet(names) => self.reload_rulesets_locked(names),
             ReloadTarget::GeoData { force } => Ok(self.reload_geodata_locked(force)),
         }
+    }
+
+    /// 原子重载路由与共享 GeoData，并在单次 `reload_lock -> geodata` 锁内同步编译并提交探测跳过与 DNS 分流。
+    pub(crate) fn reload_with_consumers(
+        &self,
+        target: ReloadTarget,
+        get_skip_list: impl FnOnce() -> Vec<String>,
+        get_dns_config: impl FnOnce() -> vague_rule::proxy_config::DnsConfig,
+        on_commit: impl FnOnce(
+            Option<crate::probe::skip::SkipMatcher>,
+            Option<crate::dns::split::DnsSplitState>,
+        ),
+    ) -> Result<bool> {
+        let _reload_guard = self
+            .inner
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match target {
+            ReloadTarget::All => {
+                let skip_list = get_skip_list();
+                let dns_cfg = get_dns_config();
+                self.reload_all_with_consumers_locked(&skip_list, &dns_cfg, on_commit)
+            }
+            ReloadTarget::RuleSet(names) => self.reload_rulesets_locked(names),
+            ReloadTarget::GeoData { force } => {
+                let skip_list = get_skip_list();
+                let dns_cfg = get_dns_config();
+                Ok(self.reload_geodata_with_consumers_locked(force, &skip_list, &dns_cfg, on_commit))
+            }
+        }
+    }
+
+    /// 在 `reload_lock -> geodata` 锁序内编译 DNS 分流状态。
+    pub(crate) fn compile_dns_split_state(
+        &self,
+        dns: &vague_rule::proxy_config::DnsConfig,
+    ) -> Result<crate::dns::split::DnsSplitState> {
+        let _reload_guard = self
+            .inner
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut geodata = self
+            .inner
+            .geodata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_dns_geodata(dns, &mut geodata);
+        crate::dns::split::DnsSplitState::from_config_with_geodata(dns, &geodata)
+    }
+
+    /// 在 `reload_lock -> geodata` 锁序内编译并原子提交 DNS 分流状态，防止与并发 `ReloadGeoData` 交错覆盖。
+    pub(crate) fn apply_dns_config_locked(
+        &self,
+        dns: &vague_rule::proxy_config::DnsConfig,
+        commit: impl FnOnce(crate::dns::split::DnsSplitState),
+    ) -> Result<()> {
+        let _reload_guard = self
+            .inner
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let split = {
+            let mut geodata = self
+                .inner
+                .geodata
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ensure_dns_geodata(dns, &mut geodata);
+            crate::dns::split::DnsSplitState::from_config_with_geodata(dns, &geodata)?
+        };
+        commit(split);
+        Ok(())
+    }
+
+    /// 在 `reload_lock -> geodata` 锁序内编译并原子提交探测跳过规则，防止与并发 `ReloadGeoData` 交错覆盖。
+    pub(crate) fn reload_probe_skip_locked<R>(
+        &self,
+        cfg: crate::probe::ProbeConfig,
+        commit: impl FnOnce(crate::probe::ProbeConfig, crate::probe::skip::SkipMatcher) -> R,
+    ) -> R {
+        let _reload_guard = self
+            .inner
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matcher = {
+            let mut geodata = self
+                .inner
+                .geodata
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::probe::skip::SkipMatcher::from_entries_with_geodata(&cfg.skip_list, &mut geodata)
+        };
+        commit(cfg, matcher)
     }
 
     pub fn paths(&self) -> &RoutingPaths {
@@ -290,11 +361,16 @@ impl RoutingEngine {
         &self,
         entries: &[String],
     ) -> crate::probe::skip::SkipMatcher {
+        let _reload_guard = self
+            .inner
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut geodata = self
             .inner
             .geodata
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::probe::skip::SkipMatcher::from_entries_with_geodata(entries, &mut geodata)
     }
 
@@ -371,6 +447,14 @@ impl RoutingEngine {
         apply_quic_block_policy(&mut decision, request, self.block_quic_proxy());
         decision
     }
+}
+
+fn ensure_dns_geodata(dns: &vague_rule::proxy_config::DnsConfig, geodata: &mut GeoDataStore) {
+    let geosites = crate::dns::split::DnsSplitState::collect_geosite_queries(dns);
+    if !geosites.is_empty() {
+        geodata.ensure_geosites(&geosites);
+    }
+    geodata.ensure_geoips(&["cn".to_owned()]);
 }
 
 fn init_compiled_routing(paths: &RoutingPaths, geodata: &mut GeoDataStore) -> CompiledRouting {

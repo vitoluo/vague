@@ -2,21 +2,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::app::config;
+use crate::config::app_config as config;
 
-use super::super::api::{Configs, ControllerClient};
+use super::super::api::ControllerClient;
 use super::super::config_merge;
-use super::bootstrap::{RuleYamlCommit, remaining_budget};
+use super::bootstrap::RuleYamlCommit;
 use super::guards::{ProcessOwner, UpdateFailureGuard, process_status_error};
 use super::lifecycle::{acquire_lifecycle_operation, ensure_stop_epoch, start_core_with_config_locked};
 use super::snapshot::{
-    advance_config_version, clear_managed_session_for, ensure_candidate_uses_current_controlled_spec,
-    get_controller_snapshot, managed_process_for, mark_snapshot_applying, matches_lease_revision,
-    snapshot_cell,
+    advance_config_version, clear_managed_session_for, get_controller_snapshot,
+    managed_process_for, mark_snapshot_applying, matches_lease_revision, snapshot_cell,
 };
-use super::types::{
-    ControllerSnapshot, CoreAvailability, CoreError, PROCESS_STATUS_CHECK_TIMEOUT, SupervisorStatus,
-};
+use super::types::{ControllerSnapshot, CoreAvailability, CoreError, SupervisorStatus};
 
 pub(super) async fn on_config_changed_supervised<F>(
     root: PathBuf,
@@ -26,17 +23,14 @@ pub(super) async fn on_config_changed_supervised<F>(
 where
     F: FnOnce() -> config::AppConfig + Send,
 {
-    let (_sequence, _operation) = acquire_lifecycle_operation(stop_epoch).await?;
-    ensure_stop_epoch(stop_epoch)?;
+    let _lifecycle = acquire_lifecycle_operation(stop_epoch).await?;
     let cfg = read_config();
 
     if cfg.configs.iter().any(|entry| entry.enabled)
         && let Some(lease) = get_controller_snapshot()?
         && let Some(process) = managed_process_for(lease.core_identity())?
     {
-        let status = process
-            .check_status_until(tokio::time::Instant::now() + PROCESS_STATUS_CHECK_TIMEOUT)
-            .await;
+        let status = process.current_status();
         if status == SupervisorStatus::CheckError {
             return Err(CoreError::ProcessStatus);
         }
@@ -61,29 +55,18 @@ async fn execute_remote_candidate_update(
     candidate: Arc<config_merge::RuntimeCandidate>,
     process: &ProcessOwner,
     failure_guard: &mut Option<UpdateFailureGuard>,
-) -> Result<(), CoreError> {
+) -> Result<ControllerSnapshot, CoreError> {
     lease
         .controller_client()
-        .put_config_payload(
-            candidate.yaml(),
-            remaining_budget(tokio::time::Instant::now() + Duration::from_secs(5))?,
-        )
+        .put_config_payload(candidate.yaml(), Duration::from_secs(5))
         .await
         .map_err(|error| CoreError::Controller(error.to_string()))?;
     if !is_applying_snapshot_current(lease)? {
         return Err(CoreError::StaleSnapshot);
     }
-    let actual = lease
-        .controller_client()
-        .get_configs(Duration::from_secs(5))
-        .await
-        .map_err(|error| CoreError::Controller(error.to_string()))?;
-    verify_general_config(&candidate, &actual)?;
     sync_probe_group_selection(lease.controller_client(), &candidate, Duration::from_secs(2))
         .await;
-    let status = process
-        .check_status_until(tokio::time::Instant::now() + PROCESS_STATUS_CHECK_TIMEOUT)
-        .await;
+    let status = process.current_status();
     if !is_applying_snapshot_current(lease)? || status != SupervisorStatus::Alive {
         if status != SupervisorStatus::Alive {
             return Err(process_status_error(status));
@@ -113,39 +96,40 @@ pub(super) async fn apply_candidate_update_locked(
         if !lease.is_current() {
             return Err(CoreError::StaleSnapshot);
         }
-        ensure_candidate_uses_current_controlled_spec(lease, &candidate)?;
         let process =
             managed_process_for(lease.core_identity())?.ok_or(CoreError::StaleSnapshot)?;
+        mark_snapshot_applying(lease)?;
         process_for_update = Some(process.clone());
-        if !lease.is_current() {
-            return Err(CoreError::StaleSnapshot);
-        }
         let guard = failure_guard.insert(UpdateFailureGuard::new(process.clone()));
         guard.arm();
         remote_update_started = true;
-        mark_snapshot_applying(lease)?;
         execute_remote_candidate_update(lease, candidate, &process, &mut failure_guard).await
     }
     .await;
-    if result.is_ok() {
+    if let Ok(next_lease) = &result {
         crate::clash::stream::reset_revision((lease.core_generation(), lease.config_version()))
             .await;
-        if let Err(error) = crate::clash::stream::start().await {
-            crate::log::error(format_args!("配置更新后重建核心数据流失败：{error}"));
-        }
+        crate::clash::stream::start_for_snapshot(next_lease.clone()).await;
     }
-    if result.is_err() && remote_update_started {
-        // 远端写入结果不确定时，在释放写锁前撤销整个旧lease并通知监督器。
-        if let Some(guard) = failure_guard.as_ref() {
-            guard.invalidate();
+    if let Err(orig_error) = result {
+        if remote_update_started {
+            // 远端写入结果不确定时，在释放写锁前撤销整个旧lease并通知监督器。
+            if let Some(guard) = failure_guard.as_ref() {
+                guard.invalidate();
+            }
+            if let Some(process) = process_for_update.as_ref() {
+                let stop_result = process.stop_and_join().await;
+                clear_managed_session_for(lease.core_identity());
+                if let Err(cleanup_error) = stop_result {
+                    return Err(CoreError::Cleanup(format!(
+                        "{orig_error}；同时回收核心失败：{cleanup_error}"
+                    )));
+                }
+            }
         }
-        if let Some(process) = process_for_update.as_ref() {
-            process.stop_and_join().await?;
-            clear_managed_session_for(lease.core_identity());
-        }
+        return Err(orig_error);
     }
-    drop(failure_guard);
-    result
+    Ok(())
 }
 
 fn is_applying_snapshot_current(lease: &ControllerSnapshot) -> Result<bool, CoreError> {
@@ -163,7 +147,7 @@ pub(super) async fn sync_probe_group_selection(
     let Some(group) = candidate.probe_group_name() else {
         return;
     };
-    let configured = crate::app::probe_config::try_get().and_then(|cfg| cfg.probe_proxy);
+    let configured = crate::config::probe::try_get().and_then(|cfg| cfg.probe_proxy);
     let target = match configured {
         Some(ref configured_target) if candidate.has_probe_member(configured_target) => {
             configured_target.as_str()
@@ -194,30 +178,4 @@ pub(super) async fn sync_probe_group_selection(
             "同步切换专属探测策略组 {group} 至 {target} 失败（不阻断核心就绪）：{error}"
         ));
     }
-}
-
-pub(super) fn verify_general_config(
-    candidate: &config_merge::RuntimeCandidate,
-    actual: &Configs,
-) -> Result<(), CoreError> {
-    let tun_enabled = actual
-        .tun
-        .as_ref()
-        .and_then(|tun| tun.get("enable"))
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
-    if actual.mode != candidate.expected_mode()
-        || actual.log_level != candidate.expected_log_level()
-        || actual.ipv6 != candidate.expected_ipv6()
-        || actual.allow_lan
-        || actual.port != 0
-        || actual.socks_port != 0
-        || actual.mixed_port != 0
-        || tun_enabled
-    {
-        return Err(CoreError::Controller(
-            "GET /configs 与受控候选不一致".into(),
-        ));
-    }
-    Ok(())
 }

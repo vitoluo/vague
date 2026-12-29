@@ -5,8 +5,6 @@ use super::{
     initialize_snapshot_with, lock_available_state, refresh_on_route_changes_with,
     refresh_snapshot_consistently_with, socket_scope_interface,
 };
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-use crate::platform::tun::Identity;
 use route_manager::Route;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use route_manager::RouteKind;
@@ -213,53 +211,6 @@ fn socket_scope_rejects_missing_or_unavailable_matching_route() {
         .unwrap_err();
     assert_eq!(unavailable.kind(), io::ErrorKind::NotConnected);
     assert_eq!(unavailable.to_string(), "作用域接口不可用");
-}
-
-#[cfg(target_os = "windows")]
-#[test]
-fn windows_session_filter_uses_luid_and_legacy_index() {
-    let identity = Identity {
-        guid: 1,
-        luid: 30,
-        if_index: 3,
-    };
-    let current_luid = Route::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8)
-        .with_if_index(30)
-        .with_luid(30);
-    let legacy_index = Route::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 24).with_if_index(3);
-    let third_party_tun = Route::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 128)
-        .with_if_index(4)
-        .with_luid(40);
-
-    let filtered = super::filter_session_routes(
-        vec![current_luid, legacy_index, third_party_tun.clone()],
-        &identity,
-    );
-
-    assert_eq!(filtered, vec![third_party_tun]);
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn unix_session_filter_uses_interface_index_and_preserves_third_party_routes() {
-    #[cfg(target_os = "linux")]
-    let identity = Identity {
-        name: "tun0".to_owned(),
-        if_index: 7,
-    };
-    #[cfg(target_os = "macos")]
-    let identity = Identity {
-        name: "utun7".to_owned(),
-        if_index: 7,
-    };
-
-    let session_route = Route::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8).with_if_index(7);
-    let third_party_route = Route::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 128).with_if_index(12);
-
-    let filtered =
-        super::filter_session_routes(vec![session_route, third_party_route.clone()], &identity);
-
-    assert_eq!(filtered, vec![third_party_route]);
 }
 
 #[cfg(target_os = "linux")]

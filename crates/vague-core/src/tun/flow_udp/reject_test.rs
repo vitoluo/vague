@@ -16,7 +16,7 @@ use super::super::{lock, run_udp_forwarder};
 use super::*;
 use crate::pipeline::CorePipeline;
 use crate::routing::{RoutingMode, RoutingPaths};
-use crate::{SsProxyConfig, TunSessionContext, TunSessionId};
+use crate::{SsProxyConfig, TunSessionContext};
 
 #[tokio::test(start_paused = true)]
 async fn icmp_rate_limiter_and_reject_log_limiter_enforce_distinct_granularity() {
@@ -143,7 +143,7 @@ async fn udp_forwarder_injects_icmp_for_reject_and_quic_block_preserves_fake_ip_
     let (stop_tx, stop_rx) = watch::channel(false);
     let (_, ss_rx) = watch::channel(0_u64);
     let observer = Arc::new(CollectObserver(Mutex::new(Vec::new())));
-    let forwarder = tokio::spawn(run_udp_forwarder(udp_rx, udp_tx, pipeline.clone(), ss_rx, TunSessionContext::new(TunSessionId::test_id(200), stop_rx), Some(observer.clone()), None, Some(icmp_tx), started_tx));
+    let forwarder = tokio::spawn(run_udp_forwarder(udp_rx, udp_tx, pipeline.clone(), ss_rx, TunSessionContext::new(stop_rx), Some(observer.clone()), None, Some(icmp_tx), started_tx));
     started_rx.await.unwrap();
 
     verify_fake_ip_and_reject_icmp(&mut stack_sink, &mut icmp_rx, fake_ip, fake_dst, reject_dst).await;

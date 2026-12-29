@@ -1,23 +1,18 @@
 use std::{
     future::Future,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
     pin::Pin,
     sync::Arc,
 };
 
 use anyhow::{Result, anyhow, bail};
 use dnsbox::{Message, Rcode, rdata::RData};
+use vague_rule::OutboundPriority;
 
-use crate::dns::DnsResolver;
+use crate::dns::{DnsResolver, FakeIpManager};
 
 const DNS_TYPE_A: u16 = 1;
 const DNS_TYPE_AAAA: u16 = 28;
-
-// 过滤范围与 Fake-IP 地址池保持一致，避免将虚拟地址误用于真实路由判断。
-const FAKE_IPV4_START: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 10);
-const FAKE_IPV4_END_EXCLUSIVE: Ipv4Addr = Ipv4Addr::new(198, 19, 255, 255);
-const FAKE_IPV6_START: Ipv6Addr = Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 10);
-const FAKE_IPV6_END_EXCLUSIVE: Ipv6Addr = Ipv6Addr::new(0x2001, 2, 0, 1, 0, 0, 0, 0);
 
 /// 域名解析目标地址族提示。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -57,11 +52,15 @@ impl DomainResolver for CoreDnsDomainResolver {
                 Some(IpFamily::V4) => query_family(&dns, &domain, DNS_TYPE_A).await,
                 Some(IpFamily::V6) => query_family(&dns, &domain, DNS_TYPE_AAAA).await,
                 None => {
+                    if !dns.ip_runtime().ipv6_outbound_available() {
+                        return query_family(&dns, &domain, DNS_TYPE_A).await;
+                    }
+                    let priority = dns.ip_runtime().outbound_priority();
                     let (v4_res, v6_res) = tokio::join!(
                         query_family(&dns, &domain, DNS_TYPE_A),
                         query_family(&dns, &domain, DNS_TYPE_AAAA),
                     );
-                    merge_dual_stack_results(v4_res, v6_res)
+                    merge_dual_stack_results(v4_res, v6_res, priority)
                 }
             }
         })
@@ -70,10 +69,10 @@ impl DomainResolver for CoreDnsDomainResolver {
 
 async fn query_family(dns: &DnsResolver, domain: &str, qtype: u16) -> Result<Vec<IpAddr>> {
     let response = dns.query_real(domain, qtype).await?;
-    extract_real_ips(&response.wire, qtype)
+    extract_real_ips(&response.wire, qtype, dns.fake_ips())
 }
 
-fn extract_real_ips(wire: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
+fn extract_real_ips(wire: &[u8], qtype: u16, fake_ips: &FakeIpManager) -> Result<Vec<IpAddr>> {
     let message = Message::parse_validated(wire)?;
     let rcode = message
         .effective_rcode()
@@ -90,7 +89,7 @@ fn extract_real_ips(wire: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
             RData::Aaaa(answer) if qtype == DNS_TYPE_AAAA => IpAddr::V6(answer.addr),
             _ => continue,
         };
-        if !in_fake_ip_pool(address) && !addresses.contains(&address) {
+        if !fake_ips.contains(address) && !addresses.contains(&address) {
             addresses.push(address);
         }
     }
@@ -100,15 +99,20 @@ fn extract_real_ips(wire: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
 fn merge_dual_stack_results(
     v4_res: Result<Vec<IpAddr>>,
     v6_res: Result<Vec<IpAddr>>,
+    priority: OutboundPriority,
 ) -> Result<Vec<IpAddr>> {
     match (v4_res, v6_res) {
-        (Ok(mut v4), Ok(v6)) => {
-            for ip in v6 {
-                if !v4.contains(&ip) {
-                    v4.push(ip);
+        (Ok(v4), Ok(v6)) => {
+            let (mut primary, secondary) = match priority {
+                OutboundPriority::PreferIpv4 => (v4, v6),
+                OutboundPriority::PreferIpv6 => (v6, v4),
+            };
+            for ip in secondary {
+                if !primary.contains(&ip) {
+                    primary.push(ip);
                 }
             }
-            Ok(v4)
+            Ok(primary)
         }
         (Ok(v4), Err(v6_err)) => {
             crate::log::debug(format_args!(
@@ -125,19 +129,6 @@ fn merge_dual_stack_results(
             Ok(v6)
         }
         (Err(v4_err), Err(v6_err)) => Err(anyhow!("双栈域名解析均失败：A={v4_err}；AAAA={v6_err}")),
-    }
-}
-
-pub(crate) fn in_fake_ip_pool(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => {
-            let value = u32::from(address);
-            value >= u32::from(FAKE_IPV4_START) && value < u32::from(FAKE_IPV4_END_EXCLUSIVE)
-        }
-        IpAddr::V6(address) => {
-            let value = u128::from(address);
-            value >= u128::from(FAKE_IPV6_START) && value < u128::from(FAKE_IPV6_END_EXCLUSIVE)
-        }
     }
 }
 

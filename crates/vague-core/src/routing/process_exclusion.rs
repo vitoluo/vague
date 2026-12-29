@@ -49,7 +49,7 @@ impl FlowEndpoints {
     }
 }
 
-fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+pub(crate) fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
     match addr {
         SocketAddr::V4(_) => addr,
         SocketAddr::V6(v6) => match v6.ip().to_canonical() {
@@ -165,18 +165,7 @@ fn path_key(path: &Path) -> Option<UniCase<String>> {
 
 #[cfg(windows)]
 pub(crate) fn normalize_path(path: &str) -> String {
-    let mut path = path.replace('\\', "/");
-    if path
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("//?/UNC/"))
-    {
-        path = format!("//{}", path.get(8..).unwrap_or_default());
-    } else if path
-        .get(..4)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("//?/"))
-    {
-        path = path.get(4..).unwrap_or_default().to_owned();
-    }
+    let path = vague_platform::connection_reset::strip_windows_verbatim_prefix(&path.replace('\\', "/"));
 
     let (root, remainder) = if let Some(rest) = path.strip_prefix("//") {
         let mut parts = rest.split('/').filter(|part| !part.is_empty());

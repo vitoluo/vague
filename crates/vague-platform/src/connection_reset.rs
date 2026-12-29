@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// IPv4 CIDR 网段过滤器。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +37,7 @@ pub struct ConnectionResetFilter {
     excluded_executables: HashSet<String>,
     excluded_remote_ips: HashSet<Ipv4Addr>,
     excluded_ipv4_cidrs: Vec<Ipv4Cidr>,
+    excluded_tun_ipv4_cidrs: Vec<Ipv4Cidr>,
 }
 
 impl ConnectionResetFilter {
@@ -70,6 +71,12 @@ impl ConnectionResetFilter {
     pub fn exclude_ipv4_cidr(&mut self, addr: Ipv4Addr, prefix_len: u8) {
         if let Some(cidr) = Ipv4Cidr::new(addr, prefix_len) {
             self.excluded_ipv4_cidrs.push(cidr);
+        }
+    }
+
+    pub fn exclude_tun_ipv4_cidr(&mut self, addr: Ipv4Addr, prefix_len: u8) {
+        if let Some(cidr) = Ipv4Cidr::new(addr, prefix_len) {
+            self.excluded_tun_ipv4_cidrs.push(cidr);
         }
     }
 
@@ -115,7 +122,11 @@ pub fn should_reset_ipv4_tcp(
     {
         return false;
     }
-    if is_tun_range(local_ip) || is_tun_range(remote_ip) {
+    if filter
+        .excluded_tun_ipv4_cidrs
+        .iter()
+        .any(|cidr| cidr.contains(local_ip) || cidr.contains(remote_ip))
+    {
         return false;
     }
     if filter.excluded_remote_ips.contains(&remote_ip)
@@ -139,9 +150,19 @@ pub fn reset_existing_connections(
     reset_existing_connections_impl(filter)
 }
 
-fn is_tun_range(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    octets[0] == 198 && (octets[1] & 0xfe) == 18
+/// 剥离规范化为正斜杠后的 Windows 扩展长度路径前缀（大小写不敏感匹配 `//?/UNC/` 与 `//?/`）。
+pub fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let (Some(prefix), Some(rest)) = (path.get(..8), path.get(8..))
+        && prefix.eq_ignore_ascii_case("//?/UNC/")
+    {
+        return format!("//{rest}");
+    }
+    if let (Some(prefix), Some(rest)) = (path.get(..4), path.get(4..))
+        && prefix.eq_ignore_ascii_case("//?/")
+    {
+        return rest.to_owned();
+    }
+    path.to_owned()
 }
 
 fn normalize_executable_key(path: &Path) -> Option<String> {
@@ -152,12 +173,7 @@ fn normalize_executable_key(path: &Path) -> Option<String> {
     }
     #[cfg(windows)]
     {
-        let mut normalized = trimmed.replace('\\', "/");
-        if let Some(rest) = normalized.strip_prefix("//?/UNC/") {
-            normalized = format!("//{rest}");
-        } else if let Some(rest) = normalized.strip_prefix("//?/") {
-            normalized = rest.to_owned();
-        }
+        let normalized = strip_windows_verbatim_prefix(&trimmed.replace('\\', "/"));
         Some(normalized.to_ascii_lowercase())
     }
     #[cfg(not(windows))]
@@ -170,8 +186,10 @@ fn normalize_executable_key(path: &Path) -> Option<String> {
 fn reset_existing_connections_impl(
     filter: &ConnectionResetFilter,
 ) -> io::Result<ConnectionResetSummary> {
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::mem::size_of;
+    use std::path::PathBuf;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, NO_ERROR,
     };
@@ -186,12 +204,14 @@ fn reset_existing_connections_impl(
     };
 
     fn query_process_executable(pid: u32) -> Option<PathBuf> {
+        // SAFETY: 仅申请 `PROCESS_QUERY_LIMITED_INFORMATION` 权限查询可执行文件路径。
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
             return None;
         }
         let mut buffer = vec![0u16; 1024];
         let mut len = buffer.len() as u32;
+        // SAFETY: `handle` 已确认非空，`buffer` 容量为 `len` 个可写 UTF-16 单元。
         let ok = unsafe {
             QueryFullProcessImageNameW(
                 handle,
@@ -200,17 +220,19 @@ fn reset_existing_connections_impl(
                 &mut len,
             )
         };
+        // SAFETY: `handle` 为上方 `OpenProcess` 返回的非空拥有型句柄，此处唯一释放。
         unsafe {
             CloseHandle(handle);
         }
         if ok == 0 || len == 0 {
             return None;
         }
-        let text = String::from_utf16_lossy(&buffer[..len as usize]);
+        let text = String::from_utf16_lossy(buffer.get(..len as usize)?);
         Some(PathBuf::from(text))
     }
 
     let mut size: u32 = 0;
+    // SAFETY: 首次调用传入空缓冲区指针，仅查询所需的 TCP 表字节长度。
     let mut code = unsafe {
         GetExtendedTcpTable(
             std::ptr::null_mut(),
@@ -225,6 +247,7 @@ fn reset_existing_connections_impl(
     let mut attempts = 0;
     while code == ERROR_INSUFFICIENT_BUFFER {
         words = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+        // SAFETY: `words` 按 `u32` 对齐且字节容量不小于 `size`。
         code = unsafe {
             GetExtendedTcpTable(
                 words.as_mut_ptr().cast::<c_void>(),
@@ -250,6 +273,7 @@ fn reset_existing_connections_impl(
         return Ok(ConnectionResetSummary::default());
     }
 
+    // SAFETY: 已校验 `words` 总字节数 >= `size_of::<MIB_TCPTABLE_OWNER_PID>()` 且按 `u32` 对齐。
     let table = unsafe { &*(words.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
     let count = table.dwNumEntries as usize;
     let available_bytes = words.len() * size_of::<u32>();
@@ -267,6 +291,7 @@ fn reset_existing_connections_impl(
     let mut pid_executables: HashMap<u32, Option<PathBuf>> = HashMap::new();
 
     for idx in 0..count {
+        // SAFETY: `idx < count` 且 `required_bytes <= available_bytes`，采用非对齐读取避免潜在对齐问题。
         let row = unsafe { std::ptr::read_unaligned(rows_ptr.add(idx)) };
         if row.dwState != MIB_TCP_STATE_ESTAB as u32 {
             continue;
@@ -284,7 +309,10 @@ fn reset_existing_connections_impl(
             let executable = pid_executables
                 .entry(pid)
                 .or_insert_with(|| query_process_executable(pid));
-            if !should_reset_ipv4_tcp(local_ip, remote_ip, pid, executable.as_deref(), filter) {
+            if executable
+                .as_deref()
+                .is_some_and(|path| filter.matches_executable(path))
+            {
                 summary.skipped += 1;
                 continue;
             }
@@ -297,6 +325,7 @@ fn reset_existing_connections_impl(
         tcp_row.dwRemoteAddr = row.dwRemoteAddr;
         tcp_row.dwRemotePort = row.dwRemotePort;
 
+        // SAFETY: `tcp_row` 为栈上完整初始化的 `MIB_TCPROW_LH` 结构体，仅删除目标 TCB。
         let status = unsafe { SetTcpEntry(&tcp_row) };
         if status == NO_ERROR {
             summary.reset += 1;
@@ -312,7 +341,6 @@ fn reset_existing_connections_impl(
 fn reset_existing_connections_impl(
     _filter: &ConnectionResetFilter,
 ) -> io::Result<ConnectionResetSummary> {
-    let _ = HashMap::<u32, Option<PathBuf>>::new();
     Ok(ConnectionResetSummary::default())
 }
 

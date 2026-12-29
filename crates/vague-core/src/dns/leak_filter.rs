@@ -1,4 +1,5 @@
 use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 /// DNS 防泄漏规则安装所需的 TUN 和应用信息。
@@ -7,6 +8,8 @@ pub struct DnsLeakFilterConfig {
     pub tun_name: String,
     pub route_interface_index: u32,
     pub app_paths: Vec<PathBuf>,
+    pub v4_target: Ipv4Addr,
+    pub v6_target: Option<Ipv6Addr>,
 }
 
 enum Backend {
@@ -16,8 +19,6 @@ enum Backend {
     Windows(crate::platform::firewall::windows::WindowsFirewall),
     #[cfg(target_os = "macos")]
     Macos,
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    Unsupported,
 }
 
 /// 持有当前平台 DNS 防泄漏规则的生命周期句柄。
@@ -55,15 +56,6 @@ impl DnsLeakFilter {
                 backend: Backend::Macos,
             })
         }
-
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-        {
-            let _ = config;
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "当前平台不支持 DNS 防泄漏规则",
-            ))
-        }
     }
 
     /// 回收当前句柄创建的规则；macOS 无规则可回收。
@@ -77,11 +69,6 @@ impl DnsLeakFilter {
             Backend::Windows(filter) => filter.cleanup(),
             #[cfg(target_os = "macos")]
             Backend::Macos => Ok(()),
-            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-            Backend::Unsupported => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "当前平台不支持 DNS 防泄漏规则清理",
-            )),
         }
     }
 }
@@ -95,9 +82,10 @@ fn linux_firewall_config(
         chain_name: "dns_guard".to_owned(),
         comment_prefix: "vague:dns-filter:vague_dns".to_owned(),
         allow_interfaces: vec!["lo".to_owned(), config.tun_name.clone()],
+        bypass_mark: Some(crate::platform::firewall::linux::DNS_BYPASS_MARK),
         port: 53,
-        v4_target: "198.18.0.2".to_owned(),
-        v6_target: "2001:2::2".to_owned(),
+        v4_target: config.v4_target.to_string(),
+        v6_target: config.v6_target.map(|ip| ip.to_string()),
     }
 }
 
@@ -105,16 +93,13 @@ impl Drop for DnsLeakFilter {
     fn drop(&mut self) {
         let result: io::Result<()> = match &mut self.backend {
             #[cfg(target_os = "linux")]
-            Backend::Linux(filter) => filter.take().map_or(Ok(()), |firewall| firewall.close()),
+            Backend::Linux(filter) => filter
+                .take()
+                .map_or(Ok(()), vague_platform::firewall::linux::LinuxFirewall::close),
             #[cfg(target_os = "windows")]
             Backend::Windows(filter) => filter.cleanup(),
             #[cfg(target_os = "macos")]
             Backend::Macos => Ok(()),
-            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-            Backend::Unsupported => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "当前平台不支持 DNS 防泄漏规则清理",
-            )),
         };
         if let Err(error) = result {
             crate::log::error(format_args!("丢弃 DNS 防泄漏规则时清理失败：{error}"));

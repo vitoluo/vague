@@ -6,7 +6,6 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::anyhow;
@@ -19,18 +18,7 @@ use crate::routing::{
 };
 
 pub(super) fn temp_data_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "vague_engine_test_{tag}_{}_{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("ruleset")).unwrap();
-    fs::create_dir_all(dir.join("runtime")).unwrap();
-    dir
+    crate::test_fixtures::temp_data_dir("vague_engine_test", tag)
 }
 
 fn push_varint(buf: &mut Vec<u8>, mut value: u64) {
@@ -152,21 +140,11 @@ pub(super) fn base_request(inbound: InboundKind) -> RouteRequest<'static> {
 }
 
 pub(super) fn sample_quic_v1_initial() -> Vec<u8> {
-    let mut packet = vec![0xC0, 0x00, 0x00, 0x00, 0x01, 0x08];
-    packet.extend_from_slice(&[0x11; 8]);
-    packet.push(0x04);
-    packet.extend_from_slice(&[0x22; 4]);
-    packet.push(0x00);
-    packet.push(0x10);
-    packet.extend_from_slice(&[0xaa; 16]);
-    packet
+    crate::test_fixtures::sample_quic_v1_initial(16)
 }
 
 pub(super) fn sample_dns_query() -> Vec<u8> {
-    vec![
-        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, b'e', b'x',
-        b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01,
-    ]
+    crate::test_fixtures::sample_dns_query(0x1234, "example.com.")
 }
 
 pub(super) fn sample_v4_ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {

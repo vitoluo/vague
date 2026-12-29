@@ -1,6 +1,7 @@
 // Windows UWP 网络隔离 API 的最小 FFI 封装。
 
 use std::ffi::c_void;
+use std::io;
 use std::ptr;
 use std::slice;
 
@@ -24,21 +25,21 @@ pub(super) struct SidAndAttributes {
 }
 
 #[repr(C)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "与 Windows INET_FIREWALL_AC_CAPABILITIES ABI 布局严格对齐")]
 pub(super) struct InetFirewallAcCapabilities {
     pub(super) count: u32,
     pub(super) capabilities: *mut c_void,
 }
 
 #[repr(C)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "与 Windows INET_FIREWALL_AC_BINARIES ABI 布局严格对齐")]
 pub(super) struct InetFirewallAcBinaries {
     pub(super) count: u32,
     pub(super) binaries: *mut c_void,
 }
 
 #[repr(C)]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "与 Windows INET_FIREWALL_APP_CONTAINER ABI 布局严格对齐")]
 pub(super) struct InetFirewallAppContainer {
     pub(super) app_container_sid: *mut c_void,
     pub(super) user_sid: *mut c_void,
@@ -69,30 +70,31 @@ pub(super) struct FirewallApi {
 }
 
 impl FirewallApi {
-    pub(super) fn load() -> Result<Self, String> {
+    pub(super) fn load() -> io::Result<Self> {
         let library_name = "FirewallAPI.dll"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect::<Vec<_>>();
-        let module = unsafe {
-            // 加载 Windows 提供的 FirewallAPI.dll，并在 FirewallApi Drop 中释放模块句柄。
-            LoadLibraryW(library_name.as_ptr())
-        };
+        // SAFETY: `library_name` 为以 NUL 结尾的 UTF-16 字符串，返回的模块句柄在 `Drop` 中释放。
+        let module = unsafe { LoadLibraryW(library_name.as_ptr()) };
         if module.is_null() {
-            return Err("加载 FirewallAPI.dll 失败".to_string());
+            return Err(io::Error::other("加载 FirewallAPI.dll 失败"));
         }
 
         let result = (|| {
             macro_rules! load_proc {
                 ($name:literal, $function_type:ty) => {{
+                    // SAFETY: `module` 已由 `LoadLibraryW` 成功加载，导出名以 NUL 结尾且为 ASCII。
                     let Some(address) = (unsafe {
-                        // 模块已由 LoadLibraryW 成功加载，导出名使用 Windows API 的 ASCII 名称。
                         GetProcAddress(module, concat!($name, "\0").as_ptr())
                     }) else {
-                        return Err(format!("FirewallAPI.dll 缺少导出函数：{}", $name));
+                        return Err(io::Error::other(format!(
+                            "FirewallAPI.dll 缺少导出函数：{}",
+                            $name
+                        )));
                     };
+                    // SAFETY: `GetProcAddress` 返回非空函数指针，目标函数签名与 Windows 导出 ABI 一致。
                     unsafe {
-                        // GetProcAddress 返回的地址已确认非空，目标类型与 Windows 导出签名一致。
                         std::mem::transmute::<
                             unsafe extern "system" fn() -> isize,
                             $function_type,
@@ -124,11 +126,12 @@ impl FirewallApi {
 
         match result {
             Ok(api) => Ok(api),
+            // SAFETY: `module` 为本函数刚成功加载且不再使用的 `HMODULE` 句柄。
             Err(error) => match unsafe { free_library(module) } {
                 Ok(()) => Err(error),
-                Err(cleanup_error) => Err(format!(
+                Err(cleanup_error) => Err(io::Error::other(format!(
                     "{error}；同时释放 FirewallAPI.dll 失败：{cleanup_error}"
-                )),
+                ))),
             },
         }
     }
@@ -141,10 +144,8 @@ impl FirewallApi {
         count: *mut u32,
         containers: *mut *mut InetFirewallAppContainer,
     ) -> u32 {
-        unsafe {
-            // 函数指针来自已加载 DLL，输出指针由对应的 Free API 释放。
-            (self.enum_app_containers_fn)(flags, count, containers)
-        }
+        // SAFETY: 函数指针来自已加载的 `FirewallAPI.dll`，参数有效性由调用方按 `# Safety` 契约保证。
+        unsafe { (self.enum_app_containers_fn)(flags, count, containers) }
     }
 
     /// # Safety
@@ -153,10 +154,8 @@ impl FirewallApi {
         &self,
         containers: *mut InetFirewallAppContainer,
     ) -> u32 {
-        unsafe {
-            // containers 必须来自同一 DLL 的枚举函数，满足 Windows API 的所有权要求。
-            (self.free_app_containers_fn)(containers)
-        }
+        // SAFETY: 函数指针来自已加载的 `FirewallAPI.dll`，`containers` 所有权契约由调用方保证。
+        unsafe { (self.free_app_containers_fn)(containers) }
     }
 
     /// # Safety
@@ -166,10 +165,8 @@ impl FirewallApi {
         count: *mut u32,
         sids: *mut *mut SidAndAttributes,
     ) -> u32 {
-        unsafe {
-            // 输出 SID 数组由 Windows API 分配，调用方在复制后按官方规则释放。
-            (self.get_app_container_config_fn)(count, sids)
-        }
+        // SAFETY: 函数指针来自已加载的 `FirewallAPI.dll`，输出指针有效性由调用方保证。
+        unsafe { (self.get_app_container_config_fn)(count, sids) }
     }
 
     /// # Safety
@@ -180,19 +177,8 @@ impl FirewallApi {
         count: u32,
         sids: *const SidAndAttributes,
     ) -> u32 {
-        unsafe {
-            // 输入缓冲区由调用方持有，并在 API 返回前保持有效。
-            (self.set_app_container_config_fn)(count, sids)
-        }
-    }
-
-    pub(super) fn close(mut self) -> Result<(), String> {
-        if self.module.is_null() {
-            return Ok(());
-        }
-        let module = self.module;
-        self.module = ptr::null_mut();
-        unsafe { free_library(module) }
+        // SAFETY: 函数指针来自已加载的 `FirewallAPI.dll`，输入缓冲区有效性由调用方保证。
+        unsafe { (self.set_app_container_config_fn)(count, sids) }
     }
 }
 
@@ -201,6 +187,7 @@ impl Drop for FirewallApi {
         if !self.module.is_null() {
             let module = self.module;
             self.module = ptr::null_mut();
+            // SAFETY: `self.module` 已置空转移所有权，`Drop` 中仅释放一次。
             let _ = unsafe { free_library(module) };
         }
     }
@@ -220,9 +207,10 @@ pub(super) fn format_network_isolation_error(api_name: &str, code: u32) -> Strin
         0x8000_4005 => "系统拒绝了低层配置",
         _ => "未知错误",
     };
-    let system_message = win32_code
-        .map(|value| std::io::Error::from_raw_os_error(value as i32).to_string())
-        .unwrap_or_else(|| "无法解析系统错误文本".to_string());
+    let system_message = win32_code.map_or_else(
+        || "无法解析系统错误文本".to_string(),
+        |value| std::io::Error::from_raw_os_error(value as i32).to_string(),
+    );
     format!("{api_name} 失败，错误码 0x{code:08X}（{explanation}：{system_message}）")
 }
 
@@ -242,8 +230,8 @@ pub(super) unsafe fn read_utf16(value: *const u16) -> Option<String> {
     if value.is_null() {
         return None;
     }
+    // SAFETY: `value` 非空，调用方保证其可读至首个 NUL 或至少 `MAX_UTF16_LENGTH` 个 UTF-16 单元。
     let text = unsafe {
-        // Windows API 返回以 NUL 结尾且在本次调用期间有效的 UTF-16 字符串。
         let mut length = 0;
         while length < MAX_UTF16_LENGTH && *value.add(length) != 0 {
             length += 1;
@@ -259,7 +247,7 @@ pub(super) unsafe fn read_utf16(value: *const u16) -> Option<String> {
 
 fn read_utf16_buffer(value: &[u16]) -> Option<String> {
     let length = value.iter().position(|item| *item == 0)?;
-    let text = String::from_utf16_lossy(&value[..length])
+    let text = String::from_utf16_lossy(value.get(..length)?)
         .trim()
         .to_string();
     (!text.is_empty()).then_some(text)
@@ -277,6 +265,7 @@ impl IndirectStringLoader {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect::<Vec<_>>();
+        // SAFETY: `library_name` 为以 NUL 结尾的 UTF-16 字符串，返回的模块句柄在 `Drop` 中释放。
         let module = unsafe { LoadLibraryW(library_name.as_ptr()) };
         if module.is_null() {
             return Self {
@@ -284,9 +273,11 @@ impl IndirectStringLoader {
                 load_string: None,
             };
         }
+        // SAFETY: `module` 已由 `LoadLibraryW` 成功加载，符号名使用 NUL 结尾的 C 字符串字面量。
         let load_string = unsafe {
             GetProcAddress(module, c"SHLoadIndirectString".as_ptr().cast())
         }
+        // SAFETY: `GetProcAddress` 返回的非空指针签名与 Windows `SHLoadIndirectString` ABI 一致。
         .map(|address| unsafe {
             std::mem::transmute::<unsafe extern "system" fn() -> isize, LoadIndirectStringFn>(
                 address,
@@ -308,6 +299,7 @@ impl IndirectStringLoader {
             .chain(std::iter::once(0))
             .collect::<Vec<_>>();
         let mut output = vec![0u16; 512];
+        // SAFETY: `source` 为 NUL 结尾 UTF-16 输入，`output` 为 `len` 个可读写的 `u16` 缓冲区，末参可空。
         let result = unsafe {
             load_string(
                 source.as_ptr(),
@@ -325,6 +317,7 @@ impl Drop for IndirectStringLoader {
         if !self.module.is_null() {
             let module = self.module;
             self.module = ptr::null_mut();
+            // SAFETY: `self.module` 已置空转移所有权，`Drop` 中仅释放一次。
             let _ = unsafe { free_library(module) };
         }
     }
@@ -332,22 +325,18 @@ impl Drop for IndirectStringLoader {
 
 /// # Safety
 /// `value` 必须为空指针，或在本次调用期间指向可读的 SID 缓冲区。
-pub(super) unsafe fn copy_sid(value: *mut c_void) -> Result<Vec<u8>, String> {
+pub(super) unsafe fn copy_sid(value: *mut c_void) -> io::Result<Vec<u8>> {
     if value.is_null() {
-        return Err("UWP SID 指针为空".to_string());
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "UWP SID 指针为空"));
     }
+    // SAFETY: `value` 已确认非空，调用方保证其指向本次调用期间可读的 SID 缓冲区。
     if unsafe { IsValidSid(value) } == 0 {
-        return Err("UWP SID 无效".to_string());
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "UWP SID 无效"));
     }
-    // IsValidSid 已确认输入 SID 有效，再读取其长度并复制。
+    // SAFETY: `IsValidSid` 已确认输入 SID 有效，可安全查询其字节长度。
     let length = unsafe { GetLengthSid(value) };
-    if length < 8 {
-        return Err("UWP SID 无效".to_string());
-    }
-    Ok(unsafe {
-        // IsValidSid 已确认缓冲区长度；复制后不再持有外部 SID 指针。
-        slice::from_raw_parts(value as *const u8, length as usize).to_vec()
-    })
+    // SAFETY: `IsValidSid` 与 `GetLengthSid` 已确认缓冲区包含 `length` 个可读字节，立即拷贝为拥有型 `Vec<u8>`。
+    Ok(unsafe { slice::from_raw_parts(value as *const u8, length as usize).to_vec() })
 }
 
 /// # Safety
@@ -356,41 +345,45 @@ pub(super) unsafe fn copy_sid(value: *mut c_void) -> Result<Vec<u8>, String> {
 pub(super) unsafe fn free_loopback_sid_config(
     count: u32,
     sids: *mut SidAndAttributes,
-) -> Result<(), String> {
+) -> io::Result<()> {
     if sids.is_null() {
         return Ok(());
     }
-    // GetAppContainerConfig 的官方示例要求使用进程堆释放每个 SID 和外层数组。
+    // SAFETY: `GetProcessHeap` 为无参线程安全查询，返回当前进程堆句柄且调用方不得关闭。
     let heap = unsafe { GetProcessHeap() };
     if heap.is_null() {
-        return Err("获取进程堆失败".to_string());
+        return Err(io::Error::other("获取进程堆失败"));
     }
     let mut errors = Vec::new();
+    // SAFETY: 调用方保证 `sids` 非空且为 `GetAppContainerConfig` 返回的 `count` 个连续条目，释放前独占访问。
     let items = unsafe { slice::from_raw_parts_mut(sids, count as usize) };
     for item in items {
+        // SAFETY: `item.sid` 非空且按 `GetAppContainerConfig` 契约由进程堆分配，仅在此处释放一次。
         if !item.sid.is_null() && unsafe { HeapFree(heap, 0, item.sid) } == 0 {
             errors.push(format!(
                 "释放 UWP SID 失败：{}",
-                std::io::Error::last_os_error()
+                io::Error::last_os_error()
             ));
         }
     }
+    // SAFETY: 所有子 SID 已尝试释放，`sids` 外层数组由进程堆分配，仅在此处释放一次。
     if unsafe { HeapFree(heap, 0, sids as *mut c_void) } == 0 {
         errors.push(format!(
             "释放 UWP SID 数组失败：{}",
-            std::io::Error::last_os_error()
+            io::Error::last_os_error()
         ));
     }
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(errors.join("；"))
+        Err(io::Error::other(errors.join("；")))
     }
 }
 
-unsafe fn free_library(module: HMODULE) -> Result<(), String> {
+unsafe fn free_library(module: HMODULE) -> io::Result<()> {
+    // SAFETY: 调用方保证 `module` 为有效的 `LoadLibraryW` 返回句柄且未被重复释放。
     if unsafe { FreeLibrary(module) } == 0 {
-        Err(std::io::Error::last_os_error().to_string())
+        Err(io::Error::last_os_error())
     } else {
         Ok(())
     }

@@ -9,7 +9,7 @@ fn proxy_bypass_string_trims_and_skips_empty_entries() {
     assert_eq!(
         proxy_bypass_string(&[
             " localhost ".to_owned(),
-            "".to_owned(),
+            String::new(),
             " 127.0.0.1 ".to_owned()
         ]),
         "localhost,127.0.0.1"

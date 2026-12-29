@@ -1,13 +1,11 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::str::FromStr;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 
-use dnsbox::{Class as WireClass, Flags, MessageBuilder, NameBuf, Rtype};
 use futures_util::future::BoxFuture;
 use shadowsocks::config::{ServerConfig, ServerType, ServerUser, ServerUserManager};
 use shadowsocks::context::Context as SsContext;
@@ -31,7 +29,7 @@ use crate::probe::{LowSpeedConfig, ProbeConfig, ProbeDetector, TempProbeCoordina
 use crate::routing::process_exclusion::FlowEndpoints;
 use crate::routing::{DomainResolver, IpFamily, MatchSource, ResolveFuture, RouteAction, RouteDecision, RoutingMode, TrackPolicy};
 use crate::tracker::{CloseCallback, ConnectionGuard, ConnectionTracker, NetworkType};
-use crate::{TunSessionContext, TunSessionId};
+use crate::TunSessionContext;
 
 pub const SERVER_PSK: &str = "EREREREREREREREREREREQ==";
 pub const USER_A_PSK: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
@@ -82,6 +80,8 @@ pub struct StubUdpOps {
     pub routing_mode: Mutex<RoutingMode>,
     pub dns_calls: AtomicUsize,
     pub real_dns_calls: AtomicUsize,
+    pub resolve_fake_calls: AtomicUsize,
+    pub last_lookup_ip: Mutex<Option<IpAddr>>,
     pub local_udp_endpoints: Mutex<Option<io::Result<LocalUdpEndpoints>>>,
 }
 
@@ -103,6 +103,8 @@ impl StubUdpOps {
             routing_mode: Mutex::new(RoutingMode::Rule),
             dns_calls: AtomicUsize::new(0),
             real_dns_calls: AtomicUsize::new(0),
+            resolve_fake_calls: AtomicUsize::new(0),
+            last_lookup_ip: Mutex::new(None),
             local_udp_endpoints: Mutex::new(None),
         }
     }
@@ -173,7 +175,8 @@ impl UdpFlowOperations for StubUdpOps {
         })
     }
 
-    fn direct_interface_index(&self, _decision: &TunFlowDecision) -> u32 {
+    fn direct_interface_index(&self, _decision: &TunFlowDecision, lookup_ip: Option<IpAddr>) -> u32 {
+        *lock(&self.last_lookup_ip) = lookup_ip;
         7
     }
 
@@ -195,17 +198,17 @@ impl UdpFlowOperations for StubUdpOps {
     fn resolve_fake_ips<'a>(
         &'a self,
         _domain: &'a str,
-        _ipv4: bool,
         _deadline: Instant,
-        _session_id: TunSessionId,
+        _flow_id: u64,
     ) -> BoxFuture<'a, Vec<IpAddr>> {
+        self.resolve_fake_calls.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move { vec![IpAddr::V4(Ipv4Addr::LOCALHOST)] })
     }
 
     fn dns_query_wire<'a>(
         &'a self,
         wire: &'a [u8],
-        _session_id: TunSessionId,
+        _flow_id: u64,
         real: bool,
     ) -> BoxFuture<'a, io::Result<Vec<u8>>> {
         if real {
@@ -247,13 +250,22 @@ impl UdpFlowOperations for StubUdpOps {
     }
 }
 
-pub fn direct_decision(source: SocketAddr, dst: SocketAddr, excluded: bool) -> TunFlowDecision {
+fn make_decision(source: SocketAddr, dst: SocketAddr, decision: RouteDecision) -> TunFlowDecision {
     TunFlowDecision {
         original: FlowEndpoints::from_udp(source, dst),
         target: OutboundTarget::Ip(dst),
         fake_ip: None,
         process: None,
-        decision: RouteDecision {
+        decision,
+        deadline: Instant::now() + Duration::from_secs(5),
+    }
+}
+
+pub fn direct_decision(source: SocketAddr, dst: SocketAddr, excluded: bool) -> TunFlowDecision {
+    make_decision(
+        source,
+        dst,
+        RouteDecision {
             source: if excluded { MatchSource::TunProcessExclusion } else { MatchSource::Rule },
             action: RouteAction::Direct,
             rule_type: if excluded { "TUN-EXCLUDE-PROCESS" } else { "MATCH" }.to_owned(),
@@ -262,17 +274,14 @@ pub fn direct_decision(source: SocketAddr, dst: SocketAddr, excluded: bool) -> T
             resolved_ips: vec![dst.ip()],
             track_policy: if excluded { TrackPolicy::Untracked } else { TrackPolicy::Tracked },
         },
-        deadline: Instant::now() + Duration::from_secs(5),
-    }
+    )
 }
 
 pub fn proxy_decision(source: SocketAddr, dst: SocketAddr, target_name: &str) -> TunFlowDecision {
-    TunFlowDecision {
-        original: FlowEndpoints::from_udp(source, dst),
-        target: OutboundTarget::Ip(dst),
-        fake_ip: None,
-        process: None,
-        decision: RouteDecision {
+    make_decision(
+        source,
+        dst,
+        RouteDecision {
             source: MatchSource::Rule,
             action: RouteAction::Proxy(target_name.to_owned()),
             rule_type: "IP-CIDR".to_owned(),
@@ -281,17 +290,14 @@ pub fn proxy_decision(source: SocketAddr, dst: SocketAddr, target_name: &str) ->
             resolved_ips: Vec::new(),
             track_policy: TrackPolicy::Tracked,
         },
-        deadline: Instant::now() + Duration::from_secs(5),
-    }
+    )
 }
 
 pub fn reject_decision(source: SocketAddr, dst: SocketAddr, drop_mode: bool) -> TunFlowDecision {
-    TunFlowDecision {
-        original: FlowEndpoints::from_udp(source, dst),
-        target: OutboundTarget::Ip(dst),
-        fake_ip: None,
-        process: None,
-        decision: RouteDecision {
+    make_decision(
+        source,
+        dst,
+        RouteDecision {
             source: MatchSource::Rule,
             action: if drop_mode { RouteAction::RejectDrop } else { RouteAction::Reject },
             rule_type: "MATCH".to_owned(),
@@ -300,13 +306,12 @@ pub fn reject_decision(source: SocketAddr, dst: SocketAddr, drop_mode: bool) -> 
             resolved_ips: Vec::new(),
             track_policy: TrackPolicy::Untracked,
         },
-        deadline: Instant::now() + Duration::from_secs(5),
-    }
+    )
 }
 
 pub fn test_session() -> (watch::Sender<bool>, TunSessionContext) {
     let (stop, rx) = watch::channel(false);
-    (stop, TunSessionContext::new(TunSessionId::test_id(99), rx))
+    (stop, TunSessionContext::new(rx))
 }
 
 pub async fn send_packet(
@@ -315,12 +320,13 @@ pub async fn send_packet(
     decision: &TunFlowDecision,
     payload: &[u8],
 ) -> io::Result<()> {
-    let path = classify_udp_path(decision, decision.original.destination, payload);
+    let pools = ops.fake_ip_pools();
+    let path = classify_udp_path(decision, decision.original.destination, payload, &pools);
     if matches!(path, UdpFlowPath::Rejected | UdpFlowPath::Dropped | UdpFlowPath::Dns) {
         return Ok(());
     }
     let session = lock(flows).session.clone();
-    dispatch_datagram(flows, ops.as_ref(), &session, decision, path, payload).await
+    dispatch_datagram(flows, ops.as_ref(), &session, crate::flow_log::next_flow_id(), decision, path, payload).await
 }
 
 pub async fn start_multi_user_ss_udp_server() -> (
@@ -372,22 +378,11 @@ pub async fn start_multi_user_ss_udp_server() -> (
 }
 
 pub fn sample_quic_initial_datagram() -> Vec<u8> {
-    let mut pkt = vec![0xC0, 0x00, 0x00, 0x00, 0x01, 0x08];
-    pkt.extend_from_slice(&[0x11; 8]);
-    pkt.push(0x04);
-    pkt.extend_from_slice(&[0x22; 4]);
-    pkt.push(0x00);
-    pkt.push(0x20);
-    pkt.extend_from_slice(&[0xaa; 32]);
-    pkt
+    crate::test_fixtures::sample_quic_v1_initial(32)
 }
 
 pub fn sample_dns_query_datagram() -> Vec<u8> {
-    let mut builder = MessageBuilder::new_vec();
-    builder.set_id(0x4321);
-    builder.set_flags(Flags::default().with_rd(true));
-    builder.push_question(NameBuf::from_str("example.com.").unwrap(), Rtype::A, WireClass::IN).unwrap();
-    builder.finish()
+    crate::test_fixtures::sample_dns_query(0x4321, "example.com.")
 }
 
 pub fn encode_ipv4_udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
@@ -425,9 +420,13 @@ pub fn quic_probe_cfg(connect_timeout_seconds: u32, low_speed_enabled: bool) -> 
             enabled: low_speed_enabled,
             window_seconds: 3,
             direct_kb_per_second: 50,
-            proxy_kb_per_second: 500,
+            proxy_speed_ratio: 3.0,
+            min_proxy_kb_per_second: 50,
         },
         skip_list: Vec::new(),
+        persist_ip_rules: false,
+        subdomain_aggregate_threshold: 5,
+        auto_skip_ttl_days: 7,
     }
 }
 

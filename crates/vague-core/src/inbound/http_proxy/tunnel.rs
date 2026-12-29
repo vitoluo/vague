@@ -7,7 +7,7 @@ use tokio::{
     sync::watch,
 };
 
-use super::pool::{OriginConnection, wait_optional_watch};
+use super::origin::{OriginConnection, wait_optional_watch};
 use super::session::HttpSession;
 use crate::pipeline::ManagedTcpStream;
 use crate::tracker::ConnectionGuard;
@@ -117,12 +117,21 @@ pub(super) async fn relay_tunnel<C, U>(
 pub(super) async fn run_connect_tunnel(
     client_upgrade: OnUpgrade,
     mut managed: ManagedTcpStream,
+    direct_probe_deadline: Option<tokio::time::Instant>,
+    replay_ctx: Option<crate::pipeline::TcpReplayContext>,
     mut cancel: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let has_replay = direct_probe_deadline.is_some() && replay_ctx.is_some();
     let mut tracker_cancel = managed.guard().map(ConnectionGuard::cancel_signal);
     let mut force_close = managed.cancel_signal();
-    let upgraded = if *cancel.borrow() || managed.is_cancelled() {
+    let upgraded = if *cancel.borrow() || (!has_replay && managed.is_cancelled()) {
         None
+    } else if has_replay {
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => None,
+            result = client_upgrade => result.ok(),
+        }
     } else {
         tokio::select! {
             biased;
@@ -134,6 +143,21 @@ pub(super) async fn run_connect_tunnel(
     };
     let was_upgraded = upgraded.is_some();
     if let Some(client) = upgraded {
+        if let (Some(probe_deadline), Some(ctx)) = (direct_probe_deadline, replay_ctx) {
+            let outcome = crate::pipeline::relay_with_ttfb_replay(
+                TokioIo::new(client),
+                managed,
+                Vec::new(),
+                probe_deadline,
+                ctx,
+                cancel,
+            )
+            .await;
+            return match outcome.io_error {
+                Some(err) if !outcome.stopped => Err(err),
+                _ => Ok(()),
+            };
+        }
         relay_tunnel(
             TokioIo::new(client),
             &mut managed,
@@ -146,7 +170,7 @@ pub(super) async fn run_connect_tunnel(
     if !was_upgraded || *cancel.borrow() || managed.is_cancelled() {
         managed.disarm_probe_verify();
     }
-    managed.close_now().await
+    managed.close_now()
 }
 
 pub(super) async fn run_http_upgrade(
@@ -181,7 +205,6 @@ pub(super) async fn run_http_upgrade(
         )
         .await;
     }
-    origin.force_close.send_replace(true);
     origin.close_cancelled().await
 }
 

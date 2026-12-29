@@ -79,22 +79,15 @@ async fn spawn_ss_tunnel_server(server_psk: &str, group_psk: &str) -> (SocketAdd
     (endpoint, task)
 }
 
-async fn verify_forward_pool_eviction(proxy_addr: SocketAddr, origin_port: u16, origin_accepts: &AtomicUsize, pipeline: &CorePipeline) {
+async fn verify_forward_uses_fresh_origin_per_request(proxy_addr: SocketAddr, origin_port: u16, origin_accepts: &AtomicUsize) {
     let mut client = TcpStream::connect(proxy_addr).await.unwrap();
-    for (idx, expected) in [(1, 1), (2, 1)] {
+    for (idx, expected) in [(1, 1), (2, 2)] {
         let req = format!("GET http://direct.origin.invalid:{origin_port}/{idx} HTTP/1.1\r\nHost: direct.origin.invalid:{origin_port}\r\n\r\n");
         client.write_all(req.as_bytes()).await.unwrap();
         let resp = read_http_response(&mut client).await;
         assert!(resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with("ok"));
         assert_eq!(origin_accepts.load(Ordering::SeqCst), expected);
     }
-    pipeline.active_routes().bump_generation();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let req3 = format!("GET http://direct.origin.invalid:{origin_port}/3 HTTP/1.1\r\nHost: direct.origin.invalid:{origin_port}\r\n\r\n");
-    client.write_all(req3.as_bytes()).await.unwrap();
-    let resp3 = read_http_response(&mut client).await;
-    assert!(resp3.starts_with("HTTP/1.1 200 OK") && resp3.ends_with("ok"));
-    assert_eq!(origin_accepts.load(Ordering::SeqCst), 2);
 }
 
 async fn verify_connect_tunnel_close_by_id(proxy_addr: SocketAddr, pipeline: &CorePipeline) {
@@ -117,19 +110,18 @@ async fn verify_connect_tunnel_close_by_id(proxy_addr: SocketAddr, pipeline: &Co
 }
 
 #[tokio::test]
-async fn forward_and_connect_preserve_domain_route_by_strategy_evict_pool_and_close_by_id() {
+async fn forward_and_connect_preserve_domain_route_by_strategy_use_fresh_origin_and_close_by_id() {
     let dir = temp_data_dir("forward_connect");
     let (origin_port, origin_accepts, origin_task) = spawn_counting_origin().await;
     let (ss_endpoint, ss_task) = spawn_ss_tunnel_server(TEST_SERVER_PSK, TEST_USER_PSK).await;
     let pipeline = build_test_pipeline(&dir, "rules:\n  - DOMAIN,direct.origin.invalid,DIRECT\n  - DOMAIN,tunnel.secret.invalid,GroupA\n  - MATCH,DIRECT\n", RoutingMode::Rule, Arc::new(StubDomainResolver(IpAddr::V4(Ipv4Addr::LOCALHOST))), None);
     pipeline.update_ss_proxy(SsProxyConfig::with_user_psks(ss_endpoint, TEST_SERVER_PSK, [("GroupA".to_owned(), TEST_USER_PSK.to_owned())])).unwrap();
-    assert!(HttpProxyServer::start(ProxyListenerConfig::new(false, "127.0.0.1", 0), pipeline.clone()).await.is_err());
 
     let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
     let server = HttpProxyServer::start(ProxyListenerConfig::new(false, "127.0.0.1", port), pipeline.clone()).await.unwrap();
     let proxy_addr = server.local_addrs()[0];
 
-    verify_forward_pool_eviction(proxy_addr, origin_port, &origin_accepts, &pipeline).await;
+    verify_forward_uses_fresh_origin_per_request(proxy_addr, origin_port, &origin_accepts).await;
     timeout(Duration::from_secs(2), origin_task).await.unwrap().unwrap();
     verify_connect_tunnel_close_by_id(proxy_addr, &pipeline).await;
     timeout(Duration::from_secs(2), ss_task).await.unwrap().unwrap();
@@ -174,8 +166,7 @@ fn emit_http_probe(pipeline: &CorePipeline, host: &str) {
         target: ProbeTarget::Domain(host.to_owned()),
         protocol: ProbeProtocol::Tcp,
         trigger: ProbeTrigger::TcpConnectFailed,
-        inbound: InboundType::Http,
-        connection_id: None,
+        inbound: crate::routing::InboundKind::Http,
         flow_id: None,
         destination_port: 80,
         source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),

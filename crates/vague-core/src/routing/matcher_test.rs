@@ -123,7 +123,7 @@ async fn logic_short_circuit_avoids_dns_and_caches_within_single_eval() {
     assert!(!eval_expr(&and_short, &mut ctx).await);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    // 多次 IP-CIDR 同一地址族查询在同一轮求值内应复用缓存。
+    // 多次 IP-CIDR 查询在同一轮求值内应复用缓存。
     let repeated_ip = CompiledExpr::And(vec![
         CompiledExpr::IpCidr {
             net: "10.0.0.0/8".parse().unwrap(),
@@ -306,5 +306,73 @@ async fn propagates_unavailable_process_info_through_logic_combinators() {
     assert_eq!(
         eval_expr_outcome(&not_proc_path, &mut ctx_diff_name).await,
         EvalOutcome::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn ip_cidr_and_ip_cidr6_resolve_without_family_restriction() {
+    struct HintRecordingResolver {
+        calls: Arc<AtomicUsize>,
+        hints: Arc<std::sync::Mutex<Vec<Option<IpFamily>>>>,
+        result_v4: Vec<IpAddr>,
+        result_v6: Vec<IpAddr>,
+    }
+
+    impl DomainResolver for HintRecordingResolver {
+        fn resolve(&self, _domain: &str, family_hint: Option<IpFamily>) -> ResolveFuture {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.hints.lock().unwrap().push(family_hint);
+            let mut out = self.result_v4.clone();
+            out.extend(&self.result_v6);
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hints = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let resolver = HintRecordingResolver {
+        calls: Arc::clone(&calls),
+        hints: Arc::clone(&hints),
+        result_v4: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+        result_v6: vec!["2001:db8::1".parse().unwrap()],
+    };
+    let geodata = GeoDataStore::new(PathBuf::new(), PathBuf::new());
+    let rulesets = HashMap::new();
+    let v4_via_cidr6 = compile_expr(
+        &ParsedExpr::IpCidr6 {
+            net: "10.0.0.0/8".parse().unwrap(),
+            no_resolve: false,
+        },
+        &geodata,
+        &rulesets,
+    )
+    .unwrap();
+    let v6_via_cidr = compile_expr(
+        &ParsedExpr::IpCidr {
+            net: "2001:db8::/32".parse().unwrap(),
+            no_resolve: false,
+        },
+        &geodata,
+        &rulesets,
+    )
+    .unwrap();
+    let expr = CompiledExpr::And(vec![v4_via_cidr6, v6_via_cidr]);
+    let input = MatchInput {
+        domain: Some("dual.example"),
+        dst_ip: None,
+        ip_family_hint: None,
+        process_name: None,
+        process_path: None,
+    };
+    let mut ctx = EvalContext::new(&input, Some(&resolver));
+    assert!(eval_expr(&expr, &mut ctx).await);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*hints.lock().unwrap(), vec![None]);
+    assert_eq!(
+        ctx.into_resolved_ips(),
+        vec![
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            "2001:db8::1".parse().unwrap(),
+        ]
     );
 }

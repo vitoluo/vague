@@ -10,7 +10,6 @@ use crate::outbound::OutboundTarget;
 use crate::pipeline::CorePipeline;
 use crate::routing::process_exclusion::FlowEndpoints;
 use crate::routing::process_lookup::ProcessInfo;
-use crate::routing::resolver::in_fake_ip_pool;
 use crate::routing::{
     InboundKind, IpFamily, MatchSource, RouteAction, RouteDecision, RouteRequest,
 };
@@ -47,6 +46,10 @@ impl TunFlowDecision {
     }
 
     pub fn ip_family_hint(&self) -> Option<IpFamily> {
+        // Fake-IP 域名目标的入站地址族仅反映客户端查询类型，不应锁死出站地址族。
+        if self.fake_ip.is_some() {
+            return None;
+        }
         Some(if self.original.destination.is_ipv4() {
             IpFamily::V4
         } else {
@@ -126,7 +129,8 @@ pub(crate) async fn resolve_tun_flow_with_deadline(
     }
 
     let destination = endpoints.destination;
-    let (domain, target, fake_ip, dst_ip) = if in_fake_ip_pool(destination.ip()) {
+    let (domain, target, fake_ip, dst_ip) =
+        if pipeline.fake_ips().contains_allocatable(destination.ip()) {
         let host = pipeline
             .fake_ips()
             .get_domain(destination.ip())
@@ -160,11 +164,16 @@ pub(crate) async fn resolve_tun_flow_with_deadline(
     };
 
     let process = pipeline.lookup_process(endpoints).await;
-    let family_hint = Some(if destination.is_ipv4() {
-        IpFamily::V4
+    // Fake-IP 域名目标不按入站地址族限定路由解析，保持与 Clash IP-CIDR/IP-CIDR6 及出站优先级一致。
+    let family_hint = if fake_ip.is_some() {
+        None
     } else {
-        IpFamily::V6
-    });
+        Some(if destination.is_ipv4() {
+            IpFamily::V4
+        } else {
+            IpFamily::V6
+        })
+    };
     let request = RouteRequest {
         inbound: InboundKind::Tun,
         protocol: endpoints.protocol,
@@ -209,7 +218,10 @@ pub async fn run_tun_inbound(
 }
 
 /// 启动 TUN 入站，并接收入向 ICMP 端口清理与出向 ICMP 反向注入通道。
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "TUN 入口决策装配需显式接收五元组、域名、fake-ip、进程与路由上下文"
+)]
 pub async fn run_tun_inbound_with_icmp(
     tcp_stack: TcpStack,
     udp_stack: UdpStack,

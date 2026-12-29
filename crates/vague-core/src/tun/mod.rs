@@ -6,7 +6,7 @@ mod tcp;
 mod udp;
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -27,6 +27,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use tokio::sync::{mpsc, watch};
 use tun_rs::AsyncDevice;
+use vague_rule::FakeIpPools;
 
 use crate::platform;
 
@@ -45,15 +46,11 @@ pub use udp::{UdpDatagram, UdpReceiver, UdpSender, UdpStack};
 const MAX_PACKET_LENGTH: usize = 65_575;
 const WINDOWS_MAX_PACKET_LENGTH: usize = 65_535;
 const SEND_RETRY_DELAY: Duration = Duration::from_millis(2);
-const TUN_IPV6_ADDRESS: Ipv6Addr = Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 1);
-#[cfg(windows)]
-const TUN_IPV4_DNS_ENDPOINT: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
-const TUN_IPV6_DNS_ENDPOINT: Ipv6Addr = Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 2);
 
-pub(super) fn is_tun_dns_endpoint(destination: SocketAddr) -> bool {
+pub(super) fn is_tun_dns_endpoint(destination: SocketAddr, pools: &FakeIpPools) -> bool {
     destination.port() == 53
-        && (destination.ip() == IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))
-            || destination.ip() == IpAddr::V6(TUN_IPV6_DNS_ENDPOINT))
+        && (destination.ip() == IpAddr::V4(pools.tun_ipv4_dns())
+            || destination.ip() == IpAddr::V6(pools.tun_ipv6_dns()))
 }
 
 pub struct NetstackParts {
@@ -104,28 +101,39 @@ impl TunDevice {
     ) -> io::Result<()> {
         ensure_bridge_active(&shutdown)?;
         let (mut stack_sink, stack_stream) = stack.split();
-        let mut input_shutdown = shutdown.clone();
-        let mut recv_buf = vec![0_u8; MAX_PACKET_LENGTH];
-        let to_stack = async {
-            loop {
-                let len = self
-                    .recv_packet_with_shutdown(&mut input_shutdown, &mut recv_buf)
-                    .await?;
-                let packet = &recv_buf[..len];
-                if let Some(sender) = &icmp_unreachable
-                    && let Some(client_endpoint) = extract_icmp_port_unreachable_udp_client(packet)
-                {
-                    let _ = sender.try_send(client_endpoint);
-                }
-                stack_sink.send(packet.to_vec()).await?;
-            }
-            #[allow(unreachable_code)]
-            Ok::<(), io::Error>(())
-        };
+        let to_stack = run_to_stack_loop(self, &mut stack_sink, shutdown.clone(), icmp_unreachable);
         let to_device = run_to_device_loop(stack_stream, icmp_inject, shutdown, self);
 
         tokio::try_join!(to_stack, to_device)?;
         Ok(())
+    }
+}
+
+async fn run_to_stack_loop<S>(
+    device: &TunDevice,
+    stack_sink: &mut S,
+    mut input_shutdown: watch::Receiver<bool>,
+    icmp_unreachable: Option<mpsc::Sender<SocketAddr>>,
+) -> io::Result<()>
+where
+    S: futures_util::Sink<Vec<u8>, Error = io::Error> + Unpin,
+{
+    let mut recv_buf = vec![0_u8; MAX_PACKET_LENGTH];
+    loop {
+        let len = device
+            .recv_packet_with_shutdown(&mut input_shutdown, &mut recv_buf)
+            .await?;
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "recv_packet_with_shutdown 保证 len <= buffer.len()"
+        )]
+        let packet = &recv_buf[..len];
+        if let Some(sender) = &icmp_unreachable
+            && let Some(client_endpoint) = extract_icmp_port_unreachable_udp_client(packet)
+        {
+            let _ = sender.try_send(client_endpoint);
+        }
+        stack_sink.send(packet.to_vec()).await?;
     }
 }
 
@@ -207,13 +215,7 @@ where
 }
 
 fn canonicalize_icmp_addr(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V4(_) => addr,
-        SocketAddr::V6(v6) => match v6.ip().to_canonical() {
-            IpAddr::V4(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
-            IpAddr::V6(v6_ip) => SocketAddr::new(IpAddr::V6(v6_ip), v6.port()),
-        },
-    }
+    crate::routing::process_exclusion::canonicalize_socket_addr(addr)
 }
 
 fn is_disallowed_icmp_ip(ip: IpAddr) -> bool {
@@ -237,8 +239,6 @@ pub(crate) fn build_icmp_port_unreachable(
     const UDP_HEADER_LEN: usize = 8;
     const ICMP_HEADER_LEN: usize = 8;
     const MAX_QUOTED_UDP_PAYLOAD: usize = 64;
-    const RFC1812_IPV4_MAX_LEN: usize = 576;
-    const RFC4443_IPV6_MAX_LEN: usize = 1280;
 
     let client_src = canonicalize_icmp_addr(client_src);
     let server_dst = canonicalize_icmp_addr(server_dst);
@@ -274,12 +274,13 @@ pub(crate) fn build_icmp_port_unreachable(
                 &mut Ipv4Packet::new_unchecked(&mut inner_buf),
                 &checksum_caps,
             );
+            let inner_udp_slice = inner_buf.get_mut(IPV4_HEADER_LEN..)?;
             UdpRepr {
                 src_port: src_v4.port(),
                 dst_port: dst_v4.port(),
             }
             .emit(
-                &mut UdpPacket::new_unchecked(&mut inner_buf[IPV4_HEADER_LEN..]),
+                &mut UdpPacket::new_unchecked(inner_udp_slice),
                 &IpAddress::Ipv4(*src_v4.ip()),
                 &IpAddress::Ipv4(*dst_v4.ip()),
                 udp_payload.len(),
@@ -289,12 +290,9 @@ pub(crate) fn build_icmp_port_unreachable(
 
             // 第二阶段：截取前 20 + 8 + min(64) 字节并经低级 Icmpv4Packet 封装外层报文。
             let quoted_len = IPV4_HEADER_LEN + UDP_HEADER_LEN + quoted_payload_len;
-            let quoted = &inner_buf[..quoted_len];
+            let quoted = inner_buf.get(..quoted_len)?;
             let icmp_len = ICMP_HEADER_LEN + quoted.len();
             let outer_total_len = IPV4_HEADER_LEN + icmp_len;
-            if outer_total_len > RFC1812_IPV4_MAX_LEN {
-                return None;
-            }
 
             let mut out = vec![0_u8; outer_total_len];
             Ipv4Repr {
@@ -306,8 +304,8 @@ pub(crate) fn build_icmp_port_unreachable(
             }
             .emit(&mut Ipv4Packet::new_unchecked(&mut out), &checksum_caps);
 
-            out[IPV4_HEADER_LEN + 4..IPV4_HEADER_LEN + ICMP_HEADER_LEN].fill(0);
-            let mut icmp = Icmpv4Packet::new_unchecked(&mut out[IPV4_HEADER_LEN..]);
+            let out_icmp = out.get_mut(IPV4_HEADER_LEN..)?;
+            let mut icmp = Icmpv4Packet::new_unchecked(out_icmp);
             icmp.set_msg_type(Icmpv4Message::DstUnreachable);
             icmp.set_msg_code(u8::from(Icmpv4DstUnreachable::PortUnreachable));
             icmp.data_mut().copy_from_slice(quoted);
@@ -332,7 +330,7 @@ pub(crate) fn build_icmp_port_unreachable(
             }
             .emit(&mut Ipv6Packet::new_unchecked(&mut inner_buf));
             {
-                let mut inner_udp = UdpPacket::new_unchecked(&mut inner_buf[IPV6_HEADER_LEN..]);
+                let mut inner_udp = UdpPacket::new_unchecked(inner_buf.get_mut(IPV6_HEADER_LEN..)?);
                 UdpRepr {
                     src_port: src_v6.port(),
                     dst_port: dst_v6.port(),
@@ -353,12 +351,9 @@ pub(crate) fn build_icmp_port_unreachable(
 
             // 第二阶段：截取前 40 + 8 + min(64) 字节并经低级 Icmpv6Packet 封装外层报文。
             let quoted_len = IPV6_HEADER_LEN + UDP_HEADER_LEN + quoted_payload_len;
-            let quoted = &inner_buf[..quoted_len];
+            let quoted = inner_buf.get(..quoted_len)?;
             let icmp_len = ICMP_HEADER_LEN + quoted.len();
             let outer_total_len = IPV6_HEADER_LEN + icmp_len;
-            if outer_total_len > RFC4443_IPV6_MAX_LEN {
-                return None;
-            }
 
             let mut out = vec![0_u8; outer_total_len];
             Ipv6Repr {
@@ -370,8 +365,8 @@ pub(crate) fn build_icmp_port_unreachable(
             }
             .emit(&mut Ipv6Packet::new_unchecked(&mut out));
 
-            out[IPV6_HEADER_LEN + 4..IPV6_HEADER_LEN + ICMP_HEADER_LEN].fill(0);
-            let mut icmp = Icmpv6Packet::new_unchecked(&mut out[IPV6_HEADER_LEN..]);
+            let out_icmp = out.get_mut(IPV6_HEADER_LEN..)?;
+            let mut icmp = Icmpv6Packet::new_unchecked(out_icmp);
             icmp.set_msg_type(Icmpv6Message::DstUnreachable);
             icmp.set_msg_code(u8::from(Icmpv6DstUnreachable::PortUnreachable));
             icmp.payload_mut().copy_from_slice(quoted);
@@ -415,7 +410,7 @@ pub(crate) fn extract_icmp_port_unreachable_udp_client(packet: &[u8]) -> Option<
             {
                 return None;
             }
-            let udp = UdpPacket::new_unchecked(&quoted[header_len..header_len + UDP_HEADER_LEN]);
+            let udp = UdpPacket::new_unchecked(quoted.get(header_len..header_len + UDP_HEADER_LEN)?);
             Some(SocketAddr::new(
                 IpAddr::V4(inner.dst_addr()),
                 udp.dst_port(),
@@ -441,7 +436,7 @@ pub(crate) fn extract_icmp_port_unreachable_udp_client(packet: &[u8]) -> Option<
                 return None;
             }
             let udp = UdpPacket::new_unchecked(
-                &quoted[IPV6_HEADER_LEN..IPV6_HEADER_LEN + UDP_HEADER_LEN],
+                quoted.get(IPV6_HEADER_LEN..IPV6_HEADER_LEN + UDP_HEADER_LEN)?,
             );
             Some(SocketAddr::new(
                 IpAddr::V6(inner.dst_addr()),
@@ -451,11 +446,13 @@ pub(crate) fn extract_icmp_port_unreachable_udp_client(packet: &[u8]) -> Option<
     }
 }
 
-/// 设备设置使用的旧配置字段。
+/// TUN 设备打开参数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TunConfig<'a> {
     pub device: &'a str,
     pub mtu: u32,
+    pub fake_ip_pools: FakeIpPools,
+    pub ipv6_stack_available: bool,
 }
 
 impl TunConfig<'_> {
@@ -471,6 +468,8 @@ impl TunConfig<'_> {
         Ok(OwnedTunConfig {
             device: self.device.to_string(),
             mtu,
+            fake_ip_pools: self.fake_ip_pools,
+            ipv6_stack_available: self.ipv6_stack_available,
         })
     }
 }
@@ -479,6 +478,8 @@ impl TunConfig<'_> {
 struct OwnedTunConfig {
     device: String,
     mtu: u16,
+    fake_ip_pools: FakeIpPools,
+    ipv6_stack_available: bool,
 }
 
 pub struct PreparedTun {
@@ -507,7 +508,7 @@ pub(crate) fn named_device_conflict(error: io::Error) -> io::Error {
 pub fn is_named_device_conflict(error: &io::Error) -> bool {
     error
         .get_ref()
-        .is_some_and(|source| source.is::<NamedDeviceConflictError>())
+        .is_some_and(<dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static >::is::<NamedDeviceConflictError>)
 }
 
 pub async fn open(config: TunConfig<'_>) -> io::Result<TunDevice> {
@@ -547,14 +548,13 @@ pub(super) struct PeerRoute {
 
 #[cfg(windows)]
 impl PeerRoute {
-    fn install(if_index: u32) -> io::Result<Self> {
-        let route = Route::new(IpAddr::V4(TUN_IPV4_DNS_ENDPOINT), 32).with_if_index(if_index);
+    fn install(if_index: u32, ipv4_dns: std::net::Ipv4Addr) -> io::Result<Self> {
+        let route = Route::new(IpAddr::V4(ipv4_dns), 32).with_if_index(if_index);
         let mut manager = RouteManager::new()?;
-        cleanup_peer_routes_with(&mut manager)?;
+        cleanup_peer_routes_with(&mut manager, ipv4_dns)?;
         manager.add(&route)?;
         crate::log::debug(format_args!(
-            "TUN已添加DNS peer主机路由 destination={}/32 interface_index={}",
-            TUN_IPV4_DNS_ENDPOINT, if_index,
+            "TUN已添加DNS peer主机路由 destination={ipv4_dns}/32 interface_index={if_index}",
         ));
         Ok(Self {
             manager: Some(manager),
@@ -566,19 +566,22 @@ impl PeerRoute {
         let Some(manager) = self.manager.as_mut() else {
             return Ok(());
         };
+        let destination = self.route.destination();
         manager.delete(&self.route)?;
         self.manager.take();
         crate::log::debug(format_args!(
-            "TUN已清理DNS peer主机路由 destination={}/32",
-            TUN_IPV4_DNS_ENDPOINT,
+            "TUN已清理DNS peer主机路由 destination={destination}/32",
         ));
         Ok(())
     }
 }
 
 #[cfg(windows)]
-fn cleanup_peer_routes_with(manager: &mut RouteManager) -> io::Result<()> {
-    let route = Route::new(IpAddr::V4(TUN_IPV4_DNS_ENDPOINT), 32);
+fn cleanup_peer_routes_with(
+    manager: &mut RouteManager,
+    ipv4_dns: std::net::Ipv4Addr,
+) -> io::Result<()> {
+    let route = Route::new(IpAddr::V4(ipv4_dns), 32);
     for existing in manager.list()?.into_iter().filter(|existing| {
         existing.destination() == route.destination() && existing.prefix() == route.prefix()
     }) {
@@ -591,14 +594,13 @@ fn cleanup_peer_routes_with(manager: &mut RouteManager) -> io::Result<()> {
 impl Drop for PeerRoute {
     fn drop(&mut self) {
         if let Some(manager) = self.manager.as_mut() {
+            let destination = self.route.destination();
             match manager.delete(&self.route) {
                 Ok(()) => crate::log::debug(format_args!(
-                    "TUN资源丢弃时已清理DNS peer主机路由 destination={}/32",
-                    TUN_IPV4_DNS_ENDPOINT,
+                    "TUN资源丢弃时已清理DNS peer主机路由 destination={destination}/32",
                 )),
                 Err(error) => crate::log::error(format_args!(
-                    "TUN资源丢弃时清理DNS peer主机路由失败 destination={}/32 error_kind={:?} raw_os_error={:?}",
-                    TUN_IPV4_DNS_ENDPOINT,
+                    "TUN资源丢弃时清理DNS peer主机路由失败 destination={destination}/32 error_kind={:?} raw_os_error={:?}",
                     error.kind(),
                     error.raw_os_error(),
                 )),
@@ -608,13 +610,6 @@ impl Drop for PeerRoute {
 }
 
 fn prepare_device(config: OwnedTunConfig) -> io::Result<PreparedTun> {
-    if !platform::elevation::is_elevated() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "准备 TUN 设备需要提升权限",
-        ));
-    }
-
     #[cfg(windows)]
     let (guid, wintun_dll_path) = {
         let path = resolve_wintun_dll_path(&std::env::current_exe()?)?;
@@ -633,13 +628,6 @@ fn prepare_device(config: OwnedTunConfig) -> io::Result<PreparedTun> {
 }
 
 fn initialize(prepared: PreparedTun) -> io::Result<DeviceParts> {
-    if !platform::elevation::is_elevated() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "创建 TUN 设备需要提升权限",
-        ));
-    }
-
     initialize_device(prepared)
 }
 
@@ -655,8 +643,7 @@ fn initialize_device(prepared: PreparedTun) -> io::Result<DeviceParts> {
             crate::log::error(format_args!(
                 "Windows TUN 配置名称已被同名网卡占用，无法接管：名称={:?}，冲突网卡GUID={}，原因={error}",
                 config.device,
-                guid.map(|value| format!("{value:032x}"))
-                    .unwrap_or_else(|| "未知".to_owned())
+                guid.map_or_else(|| "未知".to_owned(), |value| format!("{value:032x}"))
             ));
             #[cfg(not(windows))]
             crate::log::error(format_args!("TUN 设备名称冲突：{error}"));
@@ -677,25 +664,26 @@ fn initialize_device(prepared: PreparedTun) -> io::Result<DeviceParts> {
         }
     };
     let identity = platform::tun::identity(&device)?;
+    let pools = config.fake_ip_pools;
     #[cfg(target_os = "macos")]
-    // macOS utun 使用点到点 peer；指定 .2 与其他平台的 DNS endpoint 一致。
-    device.set_network_address(
-        Ipv4Addr::new(198, 18, 0, 1),
-        30,
-        Some(Ipv4Addr::new(198, 18, 0, 2)),
-    )?;
+    // macOS utun 使用点到点 peer；指定派生 .2 与其他平台的 DNS endpoint 一致。
+    device.set_network_address(pools.tun_ipv4_addr(), 30, Some(pools.tun_ipv4_dns()))?;
     #[cfg(not(target_os = "macos"))]
-    device.add_address_v4(Ipv4Addr::new(198, 18, 0, 1), 30)?;
-    device.add_address_v6(TUN_IPV6_ADDRESS, 126)?;
+    device.add_address_v4(pools.tun_ipv4_addr(), 30)?;
+    if config.ipv6_stack_available {
+        device.add_address_v6(pools.tun_ipv6_addr(), 126)?;
+    }
     device.set_mtu(config.mtu)?;
 
     #[cfg(windows)]
-    device.set_mtu_v6(config.mtu)?;
+    if config.ipv6_stack_available {
+        device.set_mtu_v6(config.mtu)?;
+    }
     device.enabled(true)?;
 
     let name = device.name()?;
     #[cfg(windows)]
-    let peer_route = PeerRoute::install(identity.if_index)?;
+    let peer_route = PeerRoute::install(identity.if_index, pools.tun_ipv4_dns())?;
 
     let (shutdown, _) = watch::channel(false);
     Ok(DeviceParts {
@@ -731,15 +719,7 @@ fn resolve_wintun_dll_path(executable: &Path) -> io::Result<PathBuf> {
     let directory = executable
         .parent()
         .ok_or_else(|| io::Error::other("无法确定当前程序所在目录"))?;
-    let path = directory.join("wintun.dll");
-    if path.is_absolute() {
-        Ok(path)
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Wintun DLL 路径不是绝对路径",
-        ))
-    }
+    Ok(directory.join("wintun.dll"))
 }
 
 #[cfg(test)]

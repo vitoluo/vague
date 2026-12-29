@@ -1,12 +1,102 @@
 [workspace]
 resolver = "3"
-members = ["crates/vague-common", "crates/vague-platform", "crates/vague-core", "crates/vague-helper", "crates/vague"]
+members = ["crates/vague-common", "crates/vague-platform", "crates/vague-rule", "crates/vague-ipc", "crates/vague-core", "crates/vague-helper", "crates/vague-migrate", "crates/vague"]
 default-members = ["crates/vague"]
 
 [workspace.package]
-version = "2.0.0"
+version = "3.0.0"
 edition = "2024"
-rust-version = "1.97.1"
+rust-version = "1.100.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+macro_use_extern_crate = "warn"
+unused_macro_rules = "warn"
+unit_bindings = "warn"
+redundant_lifetimes = "warn"
+
+[workspace.lints.clippy]
+# 1. 基础组（低优先级，允许下方单条覆盖）
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+
+# 2. 并发安全与资源清理（对齐 project-rule 锁与回滚红线）
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+mutex_atomic = "warn"
+mutex_integer = "warn"
+large_futures = "warn"
+
+# 3. 常规路径零意外 Panic（对齐 project-rule 与 release panic=abort）
+unwrap_used = "deny"
+expect_used = "deny"
+get_unwrap = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+exit = "deny"
+
+# 4. 统一日志与禁用方法收口
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+disallowed_methods = "deny"
+
+# 5. 正确性与跨平台隐蔽缺陷
+debug_assert_with_mut_call = "deny"
+path_buf_push_overwrite = "deny"
+fallible_impl_from = "warn"
+suspicious_operation_groupings = "warn"
+lossy_float_literal = "warn"
+fn_to_numeric_cast_any = "warn"
+infinite_loop = "warn"
+empty_drop = "warn"
+
+# 6. 控制流扁平化、异步与内存卫生（高信噪比精选）
+unused_async = "warn"
+manual_let_else = "warn"
+redundant_else = "warn"
+match_same_arms = "warn"
+needless_continue = "warn"
+unnested_or_patterns = "warn"
+flat_map_option = "warn"
+map_unwrap_or = "warn"
+rc_buffer = "warn"
+inefficient_to_string = "warn"
+implicit_clone = "warn"
+verbose_file_reads = "warn"
+uninlined_format_args = "warn"
+semicolon_if_nothing_returned = "warn"
+manual_assert = "warn"
+manual_instant_elapsed = "warn"
+manual_string_new = "warn"
+inconsistent_struct_constructor = "warn"
+empty_structs_with_brackets = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+try_err = "warn"
+used_underscore_binding = "warn"
+zero_sized_map_values = "warn"
+explicit_iter_loop = "warn"
+explicit_into_iter_loop = "warn"
+trivially_copy_pass_by_ref = "warn"
+trait_duplication_in_bounds = "warn"
+type_repetition_in_bounds = "warn"
+
+# 7. 依赖与 Feature 卫生
+wildcard_dependencies = "deny"
+negative_feature_names = "warn"
+redundant_feature_names = "warn"
+
+# 8. 二期规则
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "deny"
+indexing_slicing = "warn"
+redundant_closure_for_method_calls = "warn"
 
 [workspace.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["now"] }
@@ -20,12 +110,14 @@ arc-swap = "1.9.5"
 blake3 = "1.8.9"
 hex = "0.4.3"
 ipnet = "2.12.3"
+gpui-kit = "=1.1.0"
+gpui-tray = { version = "0.3", default-features = false, features = ["gpui-kit", "menu-state"] }
+psl = { version = "2", default-features = false }
 regex = "1.13.2"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "1"
 serde_json = "1"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
-slint = { version = "1.19.1", default-features = false, features = ["compat-1-18", "renderer-skia", "unstable-winit-030", "system-tray"] }
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 unicase = "2.9.0"
 tokio = { version = "1.53.3", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
@@ -42,7 +134,7 @@ rustls-platform-verifier = "0.7.0"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 http = "1"
 futures-util = { version = "0.3", default-features = false, features = ["async-await", "sink", "std"] }
-socket2 = "0.6.5"
+socket2 = { version = "0.6.5", features = ["all"] }
 smoltcp = { version = "0.14.0", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
 netstack-smoltcp = "0.2.5"
 tun-rs = { version = "2.8.13", default-features = false, features = ["address-management", "async_tokio"] }
@@ -64,19 +156,20 @@ netlink-sys = "0.9.0"
 rtnetlink = { version = "0.24.0", default-features = false, features = ["tokio_socket"] }
 wfp = "0.3.0"
 aes-gcm = "0.11.1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Networking_WinSock", "Win32_Networking_WinInet", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Networking_WinSock", "Win32_Networking_WinInet", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 widestring = "1.2.1"
 libc = "0.2.189"
 core-foundation = "0.9.4"
 system-configuration = "0.7"
 md-5 = { version = "0.10.6", default-features = false }
-lucide-slint = "1"
-slint-build = { version = "1.19.1", default-features = false, features = ["compat-1-18"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "aws_lc_rs"] }
 vague-common = { path = "crates/vague-common" }
 vague-platform = { path = "crates/vague-platform" }
-vague-core = { path = "crates/vague-core" }
-vague-helper = { path = "crates/vague-helper" }
+vague-rule = { path = "crates/vague-rule" }
+vague-ipc = { path = "crates/vague-ipc" }
+
+[patch.crates-io]
+gpui-pre = { path = "crates/gpui-pre-shim" }
 
 [profile.dev]
 debug = "line-tables-only"

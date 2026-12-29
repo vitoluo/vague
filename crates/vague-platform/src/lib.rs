@@ -2,6 +2,8 @@ pub mod connection_reset;
 pub mod dns;
 pub mod elevation;
 pub mod firewall;
+pub mod routing;
+pub mod secret;
 pub mod socket_process;
 pub mod tun;
 
@@ -13,8 +15,6 @@ pub mod uwp;
 
 #[cfg(feature = "desktop")]
 mod desktop;
-#[cfg(feature = "desktop")]
-pub mod secret;
 
 #[cfg(feature = "desktop")]
 pub use desktop::{

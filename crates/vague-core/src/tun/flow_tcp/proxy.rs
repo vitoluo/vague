@@ -82,7 +82,15 @@ pub(super) async fn handle_proxy_tcp(
             report.record_error(TcpCloseReason::ClassificationFailed, error);
         }
         ProxyClassification::Dns(classifier) => {
-            serve_dns_session(operations, classifier, client, session, report, false).await;
+            let Some(dns_session) = classifier.into_dns_session() else {
+                report.record_client_bytes(client);
+                report.record_error(
+                    TcpCloseReason::ClassificationFailed,
+                    io::Error::new(io::ErrorKind::InvalidData, "DNS分类器未保留首帧"),
+                );
+                return;
+            };
+            serve_dns_session(operations, dns_session, client, session, report, false).await;
         }
         ProxyClassification::Plain(plain) => {
             finish_plain_proxy_tcp(operations, flow, client, session, report, plain).await;
@@ -109,7 +117,7 @@ async fn finish_plain_proxy_tcp(
     if let Some(error) = preparation_error {
         report_proxy_tcp_prep_failure(operations, flow, session, &error);
         crate::flow_log::log_outbound_error(
-            Some(session.id().get()),
+            Some(report.flow_id),
             "TUN TCP代理建连",
             &crate::flow_log::format_outbound_target(&flow.target),
             &error,
@@ -122,7 +130,7 @@ async fn finish_plain_proxy_tcp(
     if let Some(error) = upstream_read_error {
         report_proxy_tcp_read_failure(operations, flow, session, &error);
         crate::flow_log::log_io_error(
-            Some(session.id().get()),
+            Some(report.flow_id),
             "TUN TCP代理首包读取",
             &crate::flow_log::format_outbound_target(&flow.target),
             &error,
@@ -130,10 +138,17 @@ async fn finish_plain_proxy_tcp(
         );
         report.record_client_bytes(client);
         report.record_error(TcpCloseReason::IoError, error);
-        close_upstream(upstream.take()).await;
+        close_upstream(upstream.take());
         return;
     }
-    let upstream = upstream.expect("普通TCP流已准备代理上游");
+    let Some(upstream) = upstream else {
+        report.record_client_bytes(client);
+        report.record_error(
+            TcpCloseReason::PreparationFailed,
+            io::Error::other("普通TCP流缺少已准备的代理上游"),
+        );
+        return;
+    };
     // 仅在确认非 DNS 的普通流量后才接入旁路追踪，避免污染连接表。
     let managed = operations.attach_verified_tcp(upstream, flow, early_server_data.is_some());
     relay_tcp(client, replay, managed, early_server_data, session, report).await;
@@ -226,7 +241,7 @@ where
             biased;
             _ = session.stopped() => ProxyAction::Stopped,
             result = wait_preparation(preparation), if preparation.is_some() => ProxyAction::Prepared(result),
-            result = read_upstream(&mut state.upstream, &mut early_buffer, can_read_upstream), if can_read_upstream => {
+            result = read_upstream(&mut state.upstream, &mut early_buffer), if can_read_upstream => {
                 ProxyAction::UpstreamRead(result)
             }
             result = state.classifier.read_next(client) => ProxyAction::Classified(result),
@@ -262,7 +277,7 @@ fn apply_proxy_action<Upstream, Preparation>(
                     ));
                     None
                 }
-                Ok(read) => Some(early_buffer[..read].to_vec()),
+                Ok(read) => early_buffer.get(..read).map(<[u8]>::to_vec),
                 Err(error) => {
                     state.upstream_read_error = Some(error);
                     None
@@ -327,20 +342,16 @@ where
 async fn read_upstream<S: AsyncRead + Unpin>(
     upstream: &mut Option<S>,
     buffer: &mut [u8],
-    enabled: bool,
 ) -> io::Result<usize> {
-    if !enabled {
-        return std::future::pending().await;
-    }
     match upstream {
         Some(upstream) => upstream.read(buffer).await,
         None => std::future::pending().await,
     }
 }
 
-async fn close_upstream(upstream: Option<OutboundTcpStream>) {
+fn close_upstream(upstream: Option<OutboundTcpStream>) {
     if let Some(upstream) = upstream {
-        let _ = upstream.close().await;
+        let _ = upstream.close();
     }
 }
 

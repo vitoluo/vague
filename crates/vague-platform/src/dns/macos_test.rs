@@ -1,46 +1,6 @@
 use super::*;
 use std::sync::Barrier;
 
-fn config() -> MacosSystemDnsConfig {
-    MacosSystemDnsConfig {
-        store_name: "test-store".to_owned(),
-        service_key: "State:/Network/Service/test/DNS".to_owned(),
-        interface_name: "lo0".to_owned(),
-        interface_index: 1,
-        ipv4_dns: Ipv4Addr::new(192, 0, 2, 1),
-        ipv6_dns: "2001:db8::1".parse().unwrap(),
-    }
-}
-
-#[test]
-fn accepts_parameterized_dns_service() {
-    assert!(validate_config(&config()).is_ok());
-}
-
-#[test]
-fn rejects_missing_store_key_or_interface() {
-    let mut invalid = config();
-    invalid.store_name.clear();
-    assert!(validate_config(&invalid).is_err());
-
-    let mut invalid = config();
-    invalid.service_key.clear();
-    assert!(validate_config(&invalid).is_err());
-
-    let mut invalid = config();
-    invalid.interface_index = 0;
-    assert!(validate_config(&invalid).is_err());
-}
-
-#[test]
-fn rejects_interface_name_with_nul() {
-    let mut invalid = config();
-    invalid.interface_name = "lo0\0trailing".to_owned();
-
-    let error = validate_config(&invalid).expect_err("含 NUL 的接口名称应被立即拒绝");
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-}
-
 #[test]
 fn wake_before_run_loop_wait_is_not_lost() {
     let (wakeup_sender, wakeup_receiver) = mpsc::sync_channel(1);
@@ -66,6 +26,7 @@ fn wake_before_run_loop_wait_is_not_lost() {
         run_current_thread_for(Duration::from_secs(4));
         let received = command_receiver.try_recv().is_ok();
         let _ = done_sender.send(received);
+        // SAFETY: `kCFRunLoopCommonModes` 为 CoreFoundation 提供的不可变全局常量。
         run_loop.remove_source(&wakeup.source, unsafe { kCFRunLoopCommonModes });
     });
 
@@ -96,16 +57,24 @@ fn wake_before_run_loop_wait_is_not_lost() {
 fn build_dns_dictionary_matches_with_cf_equal() {
     let ipv4 = Ipv4Addr::new(198, 18, 0, 2);
     let ipv6: Ipv6Addr = "fd00::2".parse().unwrap();
-    let first = build_dns_dictionary(ipv4, ipv6);
-    let second = build_dns_dictionary(ipv4, ipv6);
-    let different = build_dns_dictionary(Ipv4Addr::new(198, 18, 0, 3), ipv6);
+    let first = build_dns_dictionary(ipv4, Some(ipv6));
+    let second = build_dns_dictionary(ipv4, Some(ipv6));
+    let different = build_dns_dictionary(Ipv4Addr::new(198, 18, 0, 3), Some(ipv6));
+    let v4_only = build_dns_dictionary(ipv4, None);
 
     assert_ne!(
+        // SAFETY: `first` 与 `second` 均为有效的 CoreFoundation 字典对象。
         unsafe { CFEqual(first.as_CFTypeRef(), second.as_CFTypeRef()) },
         0
     );
     assert_eq!(
+        // SAFETY: `first` 与 `different` 均为有效的 CoreFoundation 字典对象。
         unsafe { CFEqual(first.as_CFTypeRef(), different.as_CFTypeRef()) },
+        0
+    );
+    assert_eq!(
+        // SAFETY: `first` 与 `v4_only` 均为有效的 CoreFoundation 字典对象。
+        unsafe { CFEqual(first.as_CFTypeRef(), v4_only.as_CFTypeRef()) },
         0
     );
 }

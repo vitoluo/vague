@@ -5,6 +5,7 @@ fn test_adapter(guid: u128, luid: u64, if_index: u32, addresses: Vec<(IpAddr, u8
         guid,
         luid,
         if_index,
+        oper_up: true,
         name: String::new(),
         addresses,
     }
@@ -110,16 +111,19 @@ fn interface_binding_options_use_each_family_byte_order() {
 
 #[test]
 fn parses_misaligned_sockaddr_family_and_ipv4_data() {
+    // SAFETY: `SOCKADDR_IN` 为纯 C POD 结构体，全零初始化有效。
     let mut value: SOCKADDR_IN = unsafe { std::mem::zeroed() };
     value.sin_family = AF_INET;
     value.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 0, 2, 7]);
 
     let mut storage = vec![0u8; size_of::<SOCKADDR_IN>() + 1];
+    // SAFETY: `storage` 长度为 `size_of::<SOCKADDR_IN>() + 1`，偏移 1 仍在缓冲边界内。
     let address = unsafe { storage.as_mut_ptr().add(1).cast::<SOCKADDR_IN>() };
-    // 使用非对齐写入构造 Windows API sockaddr 的同类内存布局。
+    // SAFETY: 使用非对齐写入构造 Windows API `sockaddr` 的同类内存布局，长度已在分配内。
     unsafe { address.write_unaligned(value) };
 
     assert_eq!(
+        // SAFETY: `address` 指向 `storage` 中刚写入的有效 `SOCKADDR_IN` 布局。
         unsafe { sockaddr_to_ip(address.cast()) },
         Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)))
     );
@@ -127,17 +131,20 @@ fn parses_misaligned_sockaddr_family_and_ipv4_data() {
 
 #[test]
 fn parses_misaligned_sockaddr_family_and_ipv6_data() {
+    // SAFETY: `SOCKADDR_IN6` 为纯 C POD 结构体，全零初始化有效。
     let mut value: SOCKADDR_IN6 = unsafe { std::mem::zeroed() };
     value.sin6_family = AF_INET6;
     // Windows sockaddr 字段保存 IPv6 地址字节。
     value.sin6_addr.u.Byte = Ipv6Addr::LOCALHOST.octets();
 
     let mut storage = vec![0u8; size_of::<SOCKADDR_IN6>() + 1];
+    // SAFETY: `storage` 长度为 `size_of::<SOCKADDR_IN6>() + 1`，偏移 1 仍在缓冲边界内。
     let address = unsafe { storage.as_mut_ptr().add(1).cast::<SOCKADDR_IN6>() };
-    // 使用非对齐写入构造 Windows API sockaddr 的同类内存布局。
+    // SAFETY: 使用非对齐写入构造 Windows API `sockaddr` 的同类内存布局，长度已在分配内。
     unsafe { address.write_unaligned(value) };
 
     assert_eq!(
+        // SAFETY: `address` 指向 `storage` 中刚写入的有效 `SOCKADDR_IN6` 布局。
         unsafe { sockaddr_to_ip(address.cast()) },
         Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
     );

@@ -6,15 +6,15 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::app::config;
-use crate::consts::{CLASH_DIR, CONFIGS_DIR, FIXED_YAML_PATH, RULE_YAML_PATH, RUNTIME_DIR};
+use crate::config::app_config as config;
+use crate::consts::{CLASH_DATA_DIR, CLASH_DIR, CONFIGS_DIR, FIXED_YAML_PATH, RULE_YAML_PATH};
 
 use super::super::super::api::ControllerClient;
 use super::super::super::config_merge;
 use super::super::bootstrap::RuleYamlCommit;
 use super::super::discovery::find_core;
 use super::super::lifecycle::restart_core;
-use super::super::snapshot::MANAGED_SESSION;
+use super::super::snapshot::SUPERVISOR_STATE;
 use super::super::update::sync_probe_group_selection;
 use super::test_support::{ASSETS_DIR, SNAPSHOT_TEST_LOCK, test_candidate, tmp_root};
 
@@ -30,12 +30,12 @@ fn no_enabled_config_does_not_start_core() {
     let _lock = SNAPSHOT_TEST_LOCK.lock().unwrap();
     let root = tmp_root("nostart");
     fs::create_dir_all(root.join(ASSETS_DIR)).unwrap();
-    fs::create_dir_all(root.join(RUNTIME_DIR)).unwrap();
+    fs::create_dir_all(root.join(CLASH_DATA_DIR)).unwrap();
     fs::write(root.join(FIXED_YAML_PATH), "external-ui: ui\n").unwrap();
     config::init(&root).unwrap();
     assert!(!config::get().configs.iter().any(|entry| entry.enabled));
     assert!(restart_core(&root).is_ok());
-    assert!(MANAGED_SESSION.lock().unwrap().is_none());
+    assert!(SUPERVISOR_STATE.lock().unwrap().session.is_none());
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn rule_yaml_commit_rolls_back_on_drop_and_persists_when_committed() {
 fn prepare_probe_sync_fixture() -> (std::path::PathBuf, config::AppConfig) {
     let root = tmp_root("sync_probe_select");
     fs::create_dir_all(root.join(ASSETS_DIR)).unwrap();
-    fs::create_dir_all(root.join(RUNTIME_DIR)).unwrap();
+    fs::create_dir_all(root.join(CLASH_DATA_DIR)).unwrap();
     fs::create_dir_all(root.join(CONFIGS_DIR)).unwrap();
     fs::write(root.join(FIXED_YAML_PATH), "external-ui: ui\n").unwrap();
     fs::write(
@@ -88,8 +88,8 @@ fn prepare_probe_sync_fixture() -> (std::path::PathBuf, config::AppConfig) {
         path: format!("{CONFIGS_DIR}/sub.yaml"),
         ..config::ConfigEntry::default()
     });
-    crate::app::probe_config::init_test_state(&root);
-    crate::app::probe_config::try_update(|p| {
+    crate::config::probe::init_test_state(&root);
+    crate::config::probe::try_update(|p| {
         p.enabled = true;
         p.probe_proxy = Some("NodeA".to_owned());
     })
@@ -136,14 +136,14 @@ async fn assert_probe_fallback_selects_first(
     candidate: &config_merge::RuntimeCandidate,
     seen: &Arc<std::sync::Mutex<Vec<String>>>,
 ) {
-    crate::app::probe_config::try_update(|p| p.probe_proxy = Some("MissingNode".to_owned())).unwrap();
+    crate::config::probe::try_update(|p| p.probe_proxy = Some("MissingNode".to_owned())).unwrap();
     let before = seen.lock().unwrap().len();
     sync_probe_group_selection(client, candidate, Duration::from_secs(2)).await;
     assert_eq!(seen.lock().unwrap().len(), before + 1);
     assert!(seen.lock().unwrap()[before].contains("PUT /proxies/ProbeProxy"));
     assert!(seen.lock().unwrap()[before].contains("\"name\":\"NodeA\""));
 
-    crate::app::probe_config::try_update(|p| {
+    crate::config::probe::try_update(|p| {
         p.enabled = false;
         p.probe_proxy = None;
     })

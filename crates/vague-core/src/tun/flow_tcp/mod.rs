@@ -8,16 +8,16 @@ use tokio::{
 };
 
 use crate::{
-    dns::{DnsResolver, DnsTcpSession, TcpDnsClassifier},
+    dns::{DnsResolver, DnsTcpSession},
     inbound::tun::{TUN_FLOW_BUDGET, TunFlowDecision, resolve_tun_flow_with_deadline},
     outbound::{OutboundError, OutboundTarget, OutboundTcpStream, RejectOutbound, RejectOutcome},
-    pipeline::{CorePipeline, ManagedTcpStream},
-    probe::{LowSpeedStartMode, TempProbeCoordinator},
+    pipeline::{CorePipeline, ManagedTcpOutcome, ManagedTcpStream},
+    probe::TempProbeCoordinator,
     routing::process_exclusion::FlowEndpoints,
     routing::process_lookup::ProcessInfo,
     routing::{IpFamily, RouteAction},
     tracker::NetworkType,
-    tun_flow::{TunSessionContext, TunSessionId},
+    tun_flow::TunSessionContext,
 };
 
 use super::TcpStream;
@@ -72,6 +72,22 @@ trait TcpFlowOperations: Sync {
         cancel: &'a mut watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<ManagedTcpStream, OutboundError>>;
 
+    fn connect_managed_tcp_for_replay<'a>(
+        &'a self,
+        flow: &'a TunFlowDecision,
+        cancel: &'a mut watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<ManagedTcpOutcome, OutboundError>> {
+        Box::pin(async move {
+            let stream = self.connect_managed_tcp(flow, cancel).await?;
+            Ok(ManagedTcpOutcome {
+                stream,
+                effective_deadline: flow.deadline,
+                direct_probe_deadline: None,
+                replay_ctx: None,
+            })
+        })
+    }
+
     fn attach_tcp_tracking(
         &self,
         stream: OutboundTcpStream,
@@ -110,12 +126,16 @@ trait TcpFlowOperations: Sync {
     ) -> BoxFuture<'a, io::Result<()>> {
         self.serve_dns(dns, client)
     }
+
+    fn fake_ip_pools(&self) -> vague_rule::FakeIpPools {
+        vague_rule::FakeIpPools::default()
+    }
 }
 
 struct ProductionTcpFlowOperations<'a> {
     pipeline: &'a CorePipeline,
     resolver: &'a DnsResolver,
-    session_id: TunSessionId,
+    flow_id: u64,
 }
 
 impl TcpFlowOperations for ProductionTcpFlowOperations<'_> {
@@ -162,6 +182,22 @@ impl TcpFlowOperations for ProductionTcpFlowOperations<'_> {
         ))
     }
 
+    fn connect_managed_tcp_for_replay<'a>(
+        &'a self,
+        flow: &'a TunFlowDecision,
+        cancel: &'a mut watch::Receiver<bool>,
+    ) -> BoxFuture<'a, Result<ManagedTcpOutcome, OutboundError>> {
+        let meta = flow.connection_meta(NetworkType::Tcp);
+        Box::pin(self.pipeline.connect_managed_tcp_for_replay(
+            &flow.decision,
+            flow.target.clone(),
+            flow.ip_family_hint(),
+            meta,
+            flow.deadline,
+            cancel,
+        ))
+    }
+
     fn attach_tcp_tracking(
         &self,
         stream: OutboundTcpStream,
@@ -189,7 +225,6 @@ impl TcpFlowOperations for ProductionTcpFlowOperations<'_> {
             &flow.decision,
             &flow.target,
             flow.connection_meta(NetworkType::Tcp),
-            LowSpeedStartMode::Immediate { baseline_bytes: 0 },
             has_early_downlink,
         )
     }
@@ -208,10 +243,10 @@ impl TcpFlowOperations for ProductionTcpFlowOperations<'_> {
         client: &'a mut CountedClient,
     ) -> BoxFuture<'a, io::Result<()>> {
         let resolver = self.resolver;
-        let session_id = self.session_id;
+        let flow_id = self.flow_id;
         let routing = self.pipeline.routing();
         Box::pin(async move {
-            dns.serve_for_session_with_routing(client, resolver, session_id, Some(routing))
+            dns.serve_for_flow_with_routing(client, resolver, flow_id, Some(routing))
                 .await
                 .map_err(io::Error::other)
         })
@@ -223,12 +258,16 @@ impl TcpFlowOperations for ProductionTcpFlowOperations<'_> {
         client: &'a mut CountedClient,
     ) -> BoxFuture<'a, io::Result<()>> {
         let resolver = self.resolver;
-        let session_id = self.session_id;
+        let flow_id = self.flow_id;
         Box::pin(async move {
-            dns.serve_real_for_session(client, resolver, session_id)
+            dns.serve_real_for_flow(client, resolver, flow_id)
                 .await
                 .map_err(io::Error::other)
         })
+    }
+
+    fn fake_ip_pools(&self) -> vague_rule::FakeIpPools {
+        self.pipeline.fake_ips().pools()
     }
 }
 
@@ -258,7 +297,7 @@ pub enum TcpCloseReason {
 /// 单个 TUN TCP 流的策略及转发结果。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TcpFlowReport {
-    pub session_id: TunSessionId,
+    pub flow_id: u64,
     pub original: FlowEndpoints,
     pub effective_target: Option<OutboundTarget>,
     pub process: Option<ProcessInfo>,
@@ -271,9 +310,9 @@ pub struct TcpFlowReport {
 }
 
 impl TcpFlowReport {
-    fn new(session_id: TunSessionId, original: FlowEndpoints) -> Self {
+    fn new(flow_id: u64, original: FlowEndpoints) -> Self {
         Self {
-            session_id,
+            flow_id,
             original,
             effective_target: None,
             process: None,
@@ -303,41 +342,37 @@ pub async fn forward_tcp(
     session: TunSessionContext,
     pipeline: &CorePipeline,
 ) -> TcpFlowReport {
-    let session = session.new_flow();
-    let flow_id = session.id().get();
+    let flow_id = crate::flow_log::next_flow_id();
     crate::flow_log::scope_flow_id(
         flow_id,
-        forward_tcp_with_pipeline(stream, session, pipeline),
+        Box::pin(forward_tcp_with_pipeline(stream, flow_id, session, pipeline)),
     )
     .await
 }
 
 pub(crate) async fn forward_tcp_with_pipeline(
     stream: TcpStream,
+    flow_id: u64,
     session: TunSessionContext,
     pipeline: &CorePipeline,
 ) -> TcpFlowReport {
-    let session_id = session.id();
     let resolver = pipeline.dns();
     let operations = ProductionTcpFlowOperations {
         pipeline,
         resolver,
-        session_id,
+        flow_id,
     };
-    crate::flow_log::scope_flow_id(
-        session_id.get(),
-        forward_tcp_with(Box::new(stream), session, &operations),
-    )
-    .await
+    forward_tcp_with(Box::new(stream), flow_id, session, &operations).await
 }
 
 async fn forward_tcp_with(
     stream: Box<dyn TcpFlowStream>,
+    flow_id: u64,
     mut session: TunSessionContext,
     operations: &dyn TcpFlowOperations,
 ) -> TcpFlowReport {
     let original = FlowEndpoints::from_tcp(stream.source(), stream.destination()).canonicalized();
-    let mut report = TcpFlowReport::new(session.id(), original);
+    let mut report = TcpFlowReport::new(flow_id, original);
     let mut client = CountedIo::new(stream);
     let Some(flow) = resolve_tun_flow(operations, original, &mut session, &mut report).await else {
         return report;
@@ -378,7 +413,7 @@ async fn resolve_tun_flow(
             Err(error) => {
                 crate::log::error(format_args!(
                     "TUN TCP策略解析失败 flow_id={} source={} destination={}：{error}",
-                    session.id(), original.source, original.destination,
+                    report.flow_id, original.source, original.destination,
                 ));
                 report.record_error(TcpCloseReason::PolicyFailed, error);
                 return None;
@@ -387,10 +422,10 @@ async fn resolve_tun_flow(
     };
     record_decision(report, &flow);
     if let (Some(fake_ip), OutboundTarget::Domain { host, port }) = (flow.fake_ip, &flow.target) {
-        crate::flow_log::log_fake_ip_restore(session.id().get(), "TCP", fake_ip, host, *port);
+        crate::flow_log::log_fake_ip_restore(report.flow_id, "TCP", fake_ip, host, *port);
     }
     crate::flow_log::log_route_hit(
-        session.id().get(),
+        report.flow_id,
         "TUN",
         "TCP",
         flow.original.source,
@@ -429,21 +464,13 @@ async fn handle_reject_tcp(
 
 async fn serve_dns_session(
     operations: &dyn TcpFlowOperations,
-    classifier: TcpDnsClassifier,
+    dns_session: DnsTcpSession,
     client: &mut CountedClient,
     session: &mut TunSessionContext,
     report: &mut TcpFlowReport,
     real_dns: bool,
 ) {
     report.path = TcpFlowPath::Dns;
-    let Some(dns_session) = classifier.into_dns_session() else {
-        report.record_client_bytes(client);
-        report.record_error(
-            TcpCloseReason::ClassificationFailed,
-            io::Error::new(io::ErrorKind::InvalidData, "DNS分类器未保留首帧"),
-        );
-        return;
-    };
     let served = tokio::select! {
         biased;
         _ = session.stopped() => None,
@@ -462,7 +489,7 @@ async fn serve_dns_session(
         }
         Some(Err(error)) => {
             crate::flow_log::log_io_error(
-                Some(session.id().get()),
+                Some(report.flow_id),
                 "TUN TCP DNS转发",
                 &report.original.destination.to_string(),
                 &error,

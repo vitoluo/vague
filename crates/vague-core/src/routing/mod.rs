@@ -1,18 +1,14 @@
-#[cfg(target_os = "linux")]
-mod linux;
-
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 
 use arc_swap::ArcSwapOption;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use route_manager::RouteKind;
 use route_manager::{Route, RouteListener, RouteListenerShutdown, RouteManager};
 use tokio::sync::watch;
+use vague_rule::{FakeIpPools, OutboundPriority};
 
 use crate::platform;
 use crate::tun::TunDevice;
@@ -35,6 +31,106 @@ pub use engine::{
 pub use matcher::EvalOutcome;
 pub use process_exclusion::FlowProtocol;
 pub use resolver::{CoreDnsDomainResolver, DomainResolver, IpFamily, ResolveFuture};
+
+/// 无锁 IPv6 运行能力与出站优先级状态（全原子字段）。
+pub struct IpRuntimeState {
+    ipv6_stack_available: bool,
+    ipv6_outbound_available: AtomicBool,
+    outbound_priority: AtomicU8,
+}
+
+impl Default for IpRuntimeState {
+    fn default() -> Self {
+        Self::with_initial(false, false, OutboundPriority::PreferIpv4)
+    }
+}
+
+impl IpRuntimeState {
+    pub fn new(ipv6_stack_available: bool) -> Self {
+        Self::with_initial(ipv6_stack_available, false, OutboundPriority::PreferIpv4)
+    }
+
+    pub fn with_initial(
+        ipv6_stack_available: bool,
+        ipv6_outbound_available: bool,
+        priority: OutboundPriority,
+    ) -> Self {
+        Self {
+            ipv6_stack_available,
+            ipv6_outbound_available: AtomicBool::new(ipv6_outbound_available),
+            outbound_priority: AtomicU8::new(encode_outbound_priority(priority)),
+        }
+    }
+
+    pub fn ipv6_stack_available(&self) -> bool {
+        self.ipv6_stack_available
+    }
+
+    pub fn ipv6_outbound_available(&self) -> bool {
+        self.ipv6_stack_available && self.ipv6_outbound_available.load(Ordering::Acquire)
+    }
+
+    pub fn set_ipv6_outbound_available(&self, available: bool) {
+        self.ipv6_outbound_available
+            .store(self.ipv6_stack_available && available, Ordering::Release);
+    }
+
+    pub fn outbound_priority(&self) -> OutboundPriority {
+        decode_outbound_priority(self.outbound_priority.load(Ordering::Acquire))
+    }
+
+    pub fn set_outbound_priority(&self, priority: OutboundPriority) {
+        self.outbound_priority
+            .store(encode_outbound_priority(priority), Ordering::Release);
+    }
+}
+
+fn encode_outbound_priority(priority: OutboundPriority) -> u8 {
+    match priority {
+        OutboundPriority::PreferIpv4 => 0,
+        OutboundPriority::PreferIpv6 => 1,
+    }
+}
+
+fn decode_outbound_priority(raw: u8) -> OutboundPriority {
+    if raw == 1 {
+        OutboundPriority::PreferIpv6
+    } else {
+        OutboundPriority::PreferIpv4
+    }
+}
+
+/// 基于协议栈可用性、默认 IPv6 路由与本机单播地址判定是否存在可用 IPv6 出站（零发包）。
+pub fn has_usable_ipv6_outbound(
+    stack_ok: bool,
+    ipv6_routes: &[Route],
+    addrs: &[(IpAddr, u8)],
+    pools: &FakeIpPools,
+) -> bool {
+    if !stack_ok {
+        return false;
+    }
+    let has_default_route = ipv6_routes.iter().any(|route| {
+        route.destination().is_ipv6()
+            && route.prefix() == 0
+            && route.destination().is_unspecified()
+            && route_is_forwarding_candidate(route)
+    });
+    if !has_default_route {
+        return false;
+    }
+    addrs.iter().any(|(addr, _)| {
+        let IpAddr::V6(v6) = *addr else {
+            return false;
+        };
+        !v6.is_loopback()
+            && !v6.is_unspecified()
+            && !v6.is_multicast()
+            && !v6.is_unicast_link_local()
+            && v6.to_ipv4_mapped().is_none()
+            && !pools.contains(IpAddr::V6(v6))
+    })
+}
 
 /// 只读双栈原始路由快照。
 #[derive(Debug)]
@@ -173,13 +269,11 @@ impl RouteTable {
         } else {
             snapshot.ipv6()
         };
-        let result = Self::select_interface_from_routes(
+        Self::select_interface_from_routes(
             routes,
             &destination,
             platform::tun::route_interface_index,
-        );
-        self.ensure_available()?;
-        result
+        )
     }
 
     pub fn select_interface_for_socket(&self, destination: SocketAddr) -> io::Result<u32> {
@@ -189,13 +283,11 @@ impl RouteTable {
         } else {
             snapshot.ipv6()
         };
-        let result = Self::select_interface_from_socket_routes(
+        Self::select_interface_from_socket_routes(
             routes,
             destination,
             platform::tun::route_interface_index,
-        );
-        self.ensure_available()?;
-        result
+        )
     }
 
     fn select_interface_from_socket_routes<F>(
@@ -273,7 +365,6 @@ impl RouteTable {
         destination: SocketAddr,
     ) -> io::Result<u32> {
         let interface_index = self.select_interface_for_socket(destination)?;
-        self.ensure_available()?;
         platform::tun::bind_socket_to_interface(socket, interface_index, destination.is_ipv4())?;
         Ok(interface_index)
     }
@@ -323,7 +414,7 @@ impl RouteTable {
         protocol: socket2::Protocol,
     ) -> io::Result<socket2::Socket> {
         let interface_index = self.select_interface_for_socket(destination)?;
-        self.create_bound_socket_on(destination, socket_type, protocol, interface_index)
+        self.create_bound_socket_on_unchecked(destination, socket_type, protocol, interface_index)
     }
 
     fn create_bound_socket_on(
@@ -334,13 +425,22 @@ impl RouteTable {
         interface_index: u32,
     ) -> io::Result<socket2::Socket> {
         self.ensure_available()?;
+        self.create_bound_socket_on_unchecked(destination, socket_type, protocol, interface_index)
+    }
+
+    fn create_bound_socket_on_unchecked(
+        &self,
+        destination: SocketAddr,
+        socket_type: socket2::Type,
+        protocol: socket2::Protocol,
+        interface_index: u32,
+    ) -> io::Result<socket2::Socket> {
         let domain = if destination.is_ipv4() {
             socket2::Domain::IPV4
         } else {
             socket2::Domain::IPV6
         };
         let socket = socket2::Socket::new(domain, socket_type, Some(protocol))?;
-        self.ensure_available()?;
         platform::tun::bind_socket_to_interface(&socket, interface_index, destination.is_ipv4())?;
         Ok(socket)
     }
@@ -436,7 +536,7 @@ impl Drop for ActiveRouteTableInner {
         if let Some(task) = self
             .bridge_task
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
             task.abort();
@@ -492,7 +592,7 @@ impl ActiveRouteTable {
             .inner
             .bridge_task
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
             previous.abort();
@@ -520,7 +620,7 @@ impl ActiveRouteTable {
                 .inner
                 .bridge_task
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(task);
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
         }
     }
 }
@@ -636,7 +736,7 @@ impl RouteListenerRuntime {
                     signal,
                     initial_generation,
                     device_shutdown,
-                )
+                );
             })?;
         self.refresh_thread = Some(handle);
         Ok(())
@@ -721,8 +821,7 @@ fn listen_for_route_changes(mut listener: RouteListener, signal: Arc<ListenerSig
                 state.generation = state.generation.wrapping_add(1);
                 signal.changed.notify_all();
             }
-            #[cfg(target_os = "macos")]
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(error) if platform::routing::is_duplicate_route_event(&error) => {
                 let Ok(mut state) = signal.state.lock() else {
                     crate::log::error(format_args!("路由变化代次锁已中毒，停止监听"));
                     signal.changed.notify_all();
@@ -733,7 +832,7 @@ fn listen_for_route_changes(mut listener: RouteListener, signal: Arc<ListenerSig
                 }
                 state.generation = state.generation.wrapping_add(1);
                 crate::log::debug(format_args!(
-                    "macOS路由变化通知返回已有路由，刷新原始路由快照并继续监听：{error}"
+                    "路由变化通知返回已有路由，刷新原始路由快照并继续监听：{error}"
                 ));
                 signal.changed.notify_all();
             }
@@ -843,10 +942,6 @@ fn refresh_on_route_changes_with<F>(
             ));
             return;
         }
-        if let Err(error) = device_shutdown_error(&device_shutdown) {
-            crate::log::error(format_args!("停止路由快照刷新任务：{error}"));
-            return;
-        }
         let mut target_generation = state.generation;
         drop(state);
 
@@ -864,10 +959,6 @@ fn refresh_on_route_changes_with<F>(
             }
             drop(state);
 
-            if let Err(error) = device_shutdown_error(&device_shutdown) {
-                crate::log::error(format_args!("停止路由快照刷新任务：{error}"));
-                return;
-            }
             let refreshed = read_current_snapshot();
             let state = match lock_listener_state(&signal) {
                 Ok(state) => state,
@@ -1088,18 +1179,8 @@ fn socket_scope_interface(destination: SocketAddr) -> Option<u32> {
     }
 }
 
-fn route_is_forwarding_candidate(_route: &Route) -> bool {
-    #[cfg(target_os = "linux")]
-    if _route.source_prefix() != 0 {
-        return false;
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if _route.kind() != RouteKind::Unicast {
-        return false;
-    }
-
-    true
+fn route_is_forwarding_candidate(route: &Route) -> bool {
+    platform::routing::route_is_forwarding_candidate(route)
 }
 
 #[cfg(test)]
@@ -1107,40 +1188,13 @@ fn route_is_forwarding_candidate(_route: &Route) -> bool {
 mod tests;
 
 fn read_snapshot(identity: &platform::tun::Identity) -> io::Result<RouteSnapshot> {
-    platform::tun::verify_identity(identity)?;
     let routes = read_routes()?;
     // 用设备持有的实际身份剔除本会话接口，保留其他 TUN/VPN 的路由。
-    Ok(RouteSnapshot::from_routes(filter_session_routes(
-        routes, identity,
-    )))
+    Ok(RouteSnapshot::from_routes(
+        platform::routing::filter_session_routes(routes, identity),
+    ))
 }
 
-#[cfg(target_os = "linux")]
 fn read_routes() -> io::Result<Vec<Route>> {
-    linux::list_routes()
-}
-
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn read_routes() -> io::Result<Vec<Route>> {
-    let mut manager = RouteManager::new()?;
-    manager.list()
-}
-
-#[cfg(unix)]
-fn filter_session_routes(routes: Vec<Route>, identity: &platform::tun::Identity) -> Vec<Route> {
-    routes
-        .into_iter()
-        .filter(|route| route.if_index() != Some(identity.if_index))
-        .collect()
-}
-
-#[cfg(target_os = "windows")]
-fn filter_session_routes(routes: Vec<Route>, identity: &platform::tun::Identity) -> Vec<Route> {
-    routes
-        .into_iter()
-        .filter(|route| {
-            route.luid() != Some(identity.luid)
-                && !(route.luid().is_none() && route.if_index() == Some(identity.if_index))
-        })
-        .collect()
+    platform::routing::list_routes()
 }

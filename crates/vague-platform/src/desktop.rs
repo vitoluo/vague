@@ -30,8 +30,39 @@ pub fn open_url(url: &str) -> Result<(), std::io::Error> {
     webbrowser::open(url).map(|_| ()).map_err(open_url_error)
 }
 
-fn open_url_error(_error: impl std::fmt::Display) -> std::io::Error {
-    std::io::Error::other("打开 URL 失败：系统浏览器调用失败")
+fn open_url_error(error: std::io::Error) -> std::io::Error {
+    let detail = sanitize_error_urls(&error.to_string());
+    if detail.is_empty() {
+        std::io::Error::new(error.kind(), "打开 URL 失败：系统浏览器调用失败")
+    } else {
+        std::io::Error::new(error.kind(), format!("打开 URL 失败：{detail}"))
+    }
+}
+
+fn sanitize_error_urls(text: &str) -> String {
+    text.split_whitespace()
+        .map(sanitize_url_token)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sanitize_url_token(token: &str) -> String {
+    let Some(scheme_pos) = token.find("://") else {
+        return token.to_owned();
+    };
+    let rest_start = scheme_pos + 3;
+    let prefix = &token[..rest_start];
+    let rest = &token[rest_start..];
+    let path_pos = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..path_pos];
+    let sanitized_authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let path_and_tail = &rest[path_pos..];
+    let path_end = path_and_tail
+        .find(['?', '#'])
+        .unwrap_or(path_and_tail.len());
+    format!("{prefix}{sanitized_authority}{}", &path_and_tail[..path_end])
 }
 
 /// 使用原生文件选择器返回用户选中的路径。
@@ -129,14 +160,6 @@ pub fn set_system_proxy(
         .set_system_proxy()
         .map_err(|error| std::io::Error::other(error.to_string()))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = (host, port, enabled, bypass);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "当前平台不支持系统代理",
-        ))
-    }
 }
 
 /// 更新系统代理绕过列表。
@@ -151,15 +174,7 @@ pub fn set_proxy_bypass(bypass: &[String]) -> Result<(), std::io::Error> {
     }
     #[cfg(target_os = "windows")]
     {
-        windows::set_proxy_bypass(bypass).map_err(std::io::Error::other)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        let _ = bypass;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "当前平台不支持系统代理绕过列表",
-        ))
+        windows::set_proxy_bypass(bypass)
     }
 }
 

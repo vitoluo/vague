@@ -16,7 +16,6 @@ use hyper::body::{Body as HyperBody, Incoming, SizeHint};
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::parse::remove_trailer_fields;
-use crate::probe::{ProbeDetector, TempProbeCoordinator};
 
 const EXPECT_CONTINUE_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) const GATE_WAITING: u8 = 0;
@@ -56,7 +55,6 @@ pub struct SessionBody {
     pub(super) permit: Option<OwnedSemaphorePermit>,
     pub(super) close_signal: Option<tokio::sync::oneshot::Sender<()>>,
     pub(super) cancellation: Option<Arc<CancellationSignal>>,
-    pub(super) probe_transfer_end: Option<(Arc<ProbeDetector>, Arc<TempProbeCoordinator>, u64)>,
 }
 
 impl GateControl {
@@ -192,6 +190,160 @@ impl HyperBody for GateBody {
     }
 }
 
+/// 可重放/受限缓冲的上行 HTTP 请求体。
+pub(super) enum ReplayableBody {
+    Gate(GateBody),
+    Buffered {
+        data: Option<Bytes>,
+    },
+    StreamPrefix {
+        prefix: std::collections::VecDeque<hyper::body::Frame<Bytes>>,
+        prefix_bytes: u64,
+        rest: Pin<Box<Incoming>>,
+        trailer_blocklist: Vec<HeaderName>,
+    },
+}
+
+impl HyperBody for ReplayableBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        match &mut *self {
+            Self::Gate(gate) => Pin::new(gate).poll_frame(context),
+            Self::Buffered { data } => match data.take() {
+                Some(bytes) if !bytes.is_empty() => Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes)))),
+                _ => Poll::Ready(None),
+            },
+            Self::StreamPrefix {
+                prefix,
+                prefix_bytes,
+                rest,
+                trailer_blocklist,
+            } => {
+                if let Some(mut frame) = prefix.pop_front() {
+                    if let Some(chunk) = frame.data_ref() {
+                        *prefix_bytes = prefix_bytes.saturating_sub(chunk.len() as u64);
+                    }
+                    if let Some(trailers) = frame.trailers_mut() {
+                        remove_trailer_fields(trailers, trailer_blocklist);
+                    }
+                    return Poll::Ready(Some(Ok(frame)));
+                }
+                match rest.as_mut().poll_frame(context) {
+                    Poll::Ready(Some(Ok(mut frame))) => {
+                        if let Some(trailers) = frame.trailers_mut() {
+                            remove_trailer_fields(trailers, trailer_blocklist);
+                        }
+                        Poll::Ready(Some(Ok(frame)))
+                    }
+                    result => result,
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Gate(gate) => gate.is_end_stream(),
+            Self::Buffered { data } => data.as_ref().is_none_or(Bytes::is_empty),
+            Self::StreamPrefix { prefix, rest, .. } => prefix.is_empty() && rest.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Gate(gate) => gate.size_hint(),
+            Self::Buffered { data } => {
+                SizeHint::with_exact(data.as_ref().map_or(0, |b| b.len() as u64))
+            }
+            Self::StreamPrefix {
+                prefix_bytes, rest, ..
+            } => {
+                let inner = rest.size_hint();
+                let mut hint = SizeHint::new();
+                hint.set_lower(inner.lower().saturating_add(*prefix_bytes));
+                if let Some(upper) = inner.upper() {
+                    hint.set_upper(upper.saturating_add(*prefix_bytes));
+                }
+                hint
+            }
+        }
+    }
+}
+
+/// 预读请求体最多 `limit + 1` 字节以决定是否完整缓冲可重放；遇到 trailers 或超限时降级 `StreamPrefix`。
+pub(super) async fn collect_replayable_body(
+    mut incoming: Incoming,
+    trailer_blocklist: Vec<HeaderName>,
+    limit: usize,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<(Option<Bytes>, ReplayableBody)> {
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut total: usize = 0;
+
+    loop {
+        if *cancel.borrow() {
+            return None;
+        }
+        let next = tokio::select! {
+            biased;
+            _ = cancel.changed() => return None,
+            frame = std::future::poll_fn(|cx| Pin::new(&mut incoming).poll_frame(cx)) => frame,
+        };
+        match next {
+            None => {
+                let mut merged = bytes::BytesMut::with_capacity(total);
+                for chunk in chunks {
+                    merged.extend_from_slice(&chunk);
+                }
+                let frozen = merged.freeze();
+                let body = ReplayableBody::Buffered {
+                    data: (!frozen.is_empty()).then(|| frozen.clone()),
+                };
+                return Some((Some(frozen), body));
+            }
+            Some(Ok(frame)) => {
+                if frame.is_trailers() {
+                    let mut prefix: std::collections::VecDeque<_> =
+                        chunks.into_iter().map(hyper::body::Frame::data).collect();
+                    prefix.push_back(frame);
+                    return Some((
+                        None,
+                        ReplayableBody::StreamPrefix {
+                            prefix,
+                            prefix_bytes: total as u64,
+                            rest: Box::pin(incoming),
+                            trailer_blocklist,
+                        },
+                    ));
+                }
+                if let Ok(data) = frame.into_data() {
+                    total = total.saturating_add(data.len());
+                    chunks.push(data);
+                    if total > limit {
+                        let prefix: std::collections::VecDeque<_> =
+                            chunks.into_iter().map(hyper::body::Frame::data).collect();
+                        return Some((
+                            None,
+                            ReplayableBody::StreamPrefix {
+                                prefix,
+                                prefix_bytes: total as u64,
+                                rest: Box::pin(incoming),
+                                trailer_blocklist,
+                            },
+                        ));
+                    }
+                }
+            }
+            Some(Err(_)) => return None,
+        }
+    }
+}
+
 impl SessionBody {
     pub(super) fn empty(
         permit: Option<OwnedSemaphorePermit>,
@@ -203,7 +355,6 @@ impl SessionBody {
             permit,
             close_signal,
             cancellation,
-            probe_transfer_end: None,
         }
     }
 
@@ -213,7 +364,6 @@ impl SessionBody {
         permit: Option<OwnedSemaphorePermit>,
         close_signal: Option<tokio::sync::oneshot::Sender<()>>,
         cancellation: Option<Arc<CancellationSignal>>,
-        probe_transfer_end: Option<(Arc<ProbeDetector>, Arc<TempProbeCoordinator>, u64)>,
     ) -> Self {
         Self {
             kind: BodyKind::Incoming {
@@ -223,19 +373,11 @@ impl SessionBody {
             permit,
             close_signal,
             cancellation,
-            probe_transfer_end,
         }
     }
 
     pub(super) fn finish(&mut self) {
-        if let Some((detector, temp_probe, id)) = self.probe_transfer_end.take() {
-            detector.end_transfer(id);
-            temp_probe.end_transfer(id);
-        }
-        self.permit.take();
-        if let Some(signal) = self.close_signal.take() {
-            let _ = signal.send(());
-        }
+        finish_body_fields(&mut self.permit, &mut self.close_signal);
     }
 }
 
@@ -271,7 +413,7 @@ impl HyperBody for SessionBody {
             BodyKind::Incoming {
                 body,
                 trailer_blocklist,
-            } => poll_incoming_body_frame(body, trailer_blocklist, context, &mut this.permit, &mut this.close_signal, &mut this.probe_transfer_end),
+            } => poll_incoming_body_frame(body, trailer_blocklist, context, &mut this.permit, &mut this.close_signal),
         }
     }
 
@@ -293,14 +435,12 @@ impl HyperBody for SessionBody {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn poll_incoming_body_frame(
     body: &mut Incoming,
     trailer_blocklist: &[HeaderName],
     context: &mut Context<'_>,
     permit: &mut Option<OwnedSemaphorePermit>,
     close_signal: &mut Option<tokio::sync::oneshot::Sender<()>>,
-    probe_transfer_end: &mut Option<(Arc<ProbeDetector>, Arc<TempProbeCoordinator>, u64)>,
 ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
     match Pin::new(body).poll_frame(context) {
         Poll::Ready(Some(Ok(mut frame))) => {
@@ -310,11 +450,11 @@ fn poll_incoming_body_frame(
             Poll::Ready(Some(Ok(frame)))
         }
         Poll::Ready(Some(Err(error))) => {
-            finish_body_fields(permit, close_signal, probe_transfer_end);
+            finish_body_fields(permit, close_signal);
             Poll::Ready(Some(Err(Box::new(error))))
         }
         Poll::Ready(None) => {
-            finish_body_fields(permit, close_signal, probe_transfer_end);
+            finish_body_fields(permit, close_signal);
             Poll::Ready(None)
         }
         Poll::Pending => Poll::Pending,
@@ -324,12 +464,7 @@ fn poll_incoming_body_frame(
 fn finish_body_fields(
     permit: &mut Option<OwnedSemaphorePermit>,
     close_signal: &mut Option<tokio::sync::oneshot::Sender<()>>,
-    probe_transfer_end: &mut Option<(Arc<ProbeDetector>, Arc<TempProbeCoordinator>, u64)>,
 ) {
-    if let Some((detector, temp_probe, id)) = probe_transfer_end.take() {
-        detector.end_transfer(id);
-        temp_probe.end_transfer(id);
-    }
     permit.take();
     if let Some(signal) = close_signal.take() {
         let _ = signal.send(());

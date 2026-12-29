@@ -1,12 +1,18 @@
 use super::*;
 use std::sync::Arc;
-use tokio::time::{advance, timeout};
+use std::time::Duration;
+use tokio::time::advance;
 
 fn test_manager(v4_start: u128, v4_end: u128, v6_start: u128, v6_end: u128) -> FakeIpManager {
-    let mut state = State::new();
-    state.ipv4 = AddressPool::new(AddressFamily::Ipv4, v4_start, v4_end, None);
-    state.ipv6 = AddressPool::new(AddressFamily::Ipv6, v6_start, v6_end, None);
-    FakeIpManager::spawn(state)
+    let mut state = State::from_pools(&FakeIpPools::default());
+    state.ipv4 = AddressPool::new(AddressFamily::Ipv4, v4_start, v4_end - 1, None);
+    state.ipv6 = AddressPool::new(AddressFamily::Ipv6, v6_start, v6_end - 1, None);
+    let (pool_revision, _) = watch::channel(0);
+    FakeIpManager {
+        pools: ArcSwap::from_pointee(FakeIpPools::default()),
+        pool_revision,
+        state: Mutex::new(state),
+    }
 }
 
 fn v4(value: u32) -> IpAddr {
@@ -17,8 +23,8 @@ fn v6(value: u128) -> IpAddr {
     IpAddr::V6(Ipv6Addr::from(value))
 }
 
-#[tokio::test]
-async fn allocates_normalizes_and_wraps_cursor_across_families() {
+#[test]
+fn default_works_without_tokio_runtime_and_normalizes_domains() {
     let v4_base = u32::from(Ipv4Addr::new(198, 18, 0, 0));
     let v6_base = u128::from(Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 0));
     let manager = FakeIpManager::default();
@@ -47,7 +53,7 @@ async fn allocates_normalizes_and_wraps_cursor_across_families() {
         );
     }
 
-    let mut ipv6 = AddressPool::ipv6();
+    let mut ipv6 = AddressPool::from_v6_pool(&FakeIpPools::default());
     let ipv6_end = v6_base + (1_u128 << 80);
     assert_eq!(ipv6.start, v6_base + 10);
     assert_eq!(
@@ -59,209 +65,83 @@ async fn allocates_normalizes_and_wraps_cursor_across_families() {
     ipv6.start = ipv6_end - 2;
     ipv6.next = ipv6.start;
     let first = ipv6.next_free_ip().unwrap();
-    ipv6.by_ip.put(
-        first,
-        Mapping {
-            domain: "first-v6".into(),
-            expires_at: Instant::now() + LEASE,
-        },
-    );
+    ipv6.by_ip.put(first, "first-v6".into());
     let last = ipv6.next_free_ip().unwrap();
     assert_eq!(last, ipv6.address(ipv6_end - 1));
-    ipv6.by_ip.put(
-        last,
-        Mapping {
-            domain: "last-v6".into(),
-            expires_at: Instant::now() + LEASE,
-        },
-    );
+    ipv6.by_ip.put(last, "last-v6".into());
     ipv6.remove(first);
     assert_eq!(ipv6.next_free_ip(), Some(first));
 
     let start = 10_u128;
-    let mut wrapped = AddressPool::new(AddressFamily::Ipv4, start, start + 4, Some(start + 1));
-    let now = Instant::now();
+    let mut wrapped = AddressPool::new(AddressFamily::Ipv4, start, start + 3, Some(start + 1));
     for (value, domain) in [(start, "one"), (start + 2, "two")] {
         let ip = v4(value as u32);
         let domain: Arc<str> = domain.into();
         wrapped.by_domain.insert(Arc::clone(&domain), ip);
-        wrapped.by_ip.put(
-            ip,
-            Mapping {
-                domain,
-                expires_at: now + LEASE,
-            },
-        );
+        wrapped.by_ip.put(ip, domain);
     }
     wrapped.next = start;
     assert_eq!(wrapped.next_free_ip(), Some(v4((start + 3) as u32)));
     assert_eq!(wrapped.next, start);
 }
 
-#[tokio::test(start_paused = true)]
-async fn forward_and_reverse_lookups_respect_renewal_and_expiry_thresholds() {
+#[test]
+fn reconfigure_switches_pools_clears_mappings_and_bumps_revision() {
     let manager = FakeIpManager::default();
-    let ip = manager.get_ip("lease.test", RecordType::A).unwrap();
-    manager
-        .state
-        .lock()
-        .unwrap()
-        .ipv4
-        .by_ip
-        .get_mut(&ip)
-        .unwrap()
-        .expires_at = Instant::now() + Duration::from_secs(10);
-    assert_eq!(manager.get_ip("lease.test", RecordType::A).unwrap(), ip);
-    assert_eq!(
-        manager
-            .state
-            .lock()
-            .unwrap()
-            .ipv4
-            .by_ip
-            .peek(&ip)
-            .unwrap()
-            .expires_at,
-        Instant::now() + LEASE
+    let old_ip = manager.get_ip("alpha.test", RecordType::A).unwrap();
+    assert!(manager.contains(old_ip));
+    assert_eq!(manager.pool_revision(), 0);
+
+    // 相同配置不重置、不递增版本号。
+    assert!(!manager.reconfigure(FakeIpPools::default()));
+    assert_eq!(manager.pool_revision(), 0);
+    assert_eq!(manager.get_domain(old_ip).unwrap(), "alpha.test");
+
+    let next_pools = FakeIpPools::from_nets(
+        vague_rule::parse_fake_ipv4_pool("100.64.0.0/10").unwrap(),
+        vague_rule::parse_fake_ipv6_pool("fd00:2::/64").unwrap(),
     );
+    let mut rx = manager.subscribe_pool_revision();
+    assert!(manager.reconfigure(next_pools));
+    assert_eq!(manager.pool_revision(), 1);
+    assert_eq!(*rx.borrow_and_update(), 1);
+    assert!(manager.get_domain(old_ip).is_err());
+    assert!(!manager.contains(old_ip));
+    let new_ip = manager.get_ip("alpha.test", RecordType::A).unwrap();
+    assert_eq!(new_ip, IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)));
+    assert!(manager.contains(new_ip));
+}
 
-    manager
-        .state
-        .lock()
-        .unwrap()
-        .ipv4
-        .by_ip
-        .get_mut(&ip)
-        .unwrap()
-        .expires_at = Instant::now() + Duration::from_millis(9_999);
-    let renewed = manager.get_ip("lease.test", RecordType::A).unwrap();
-    assert_ne!(renewed, ip);
-    assert!(manager.get_domain(ip).is_err());
+#[test]
+fn address_pool_handles_u128_max_inclusive_without_overflow() {
+    let mut pool = AddressPool::new(AddressFamily::Ipv6, u128::MAX - 1, u128::MAX, None);
+    let first = pool.next_free_ip().unwrap();
+    assert_eq!(first, v6(u128::MAX - 1));
+    pool.by_ip.put(first, "a".into());
+    let second = pool.next_free_ip().unwrap();
+    assert_eq!(second, v6(u128::MAX));
+    pool.by_ip.put(second, "b".into());
+    assert_eq!(pool.next_free_ip(), None);
+}
 
-    let rev_ip = manager.get_ip("reverse.test", RecordType::A).unwrap();
-    manager
-        .state
-        .lock()
-        .unwrap()
-        .ipv4
-        .by_ip
-        .get_mut(&rev_ip)
-        .unwrap()
-        .expires_at = Instant::now() + Duration::from_secs(1);
-    assert_eq!(manager.get_domain(rev_ip).unwrap(), "reverse.test");
+#[tokio::test(start_paused = true)]
+async fn mappings_remain_resolvable_after_five_minutes_when_pool_is_not_full() {
+    let manager = FakeIpManager::default();
+    let ip_v4 = manager.get_ip("long-lived.test", RecordType::A).unwrap();
+    let ip_v6 = manager.get_ip("long-lived.test", RecordType::Aaaa).unwrap();
+
+    advance(Duration::from_secs(10 * 60)).await;
+    assert_eq!(manager.get_domain(ip_v4).unwrap(), "long-lived.test");
+    assert_eq!(manager.get_domain(ip_v6).unwrap(), "long-lived.test");
     assert_eq!(
-        manager
-            .state
-            .lock()
-            .unwrap()
-            .ipv4
-            .by_ip
-            .peek(&rev_ip)
-            .unwrap()
-            .expires_at,
-        Instant::now() + LEASE
-    );
-
-    manager
-        .state
-        .lock()
-        .unwrap()
-        .ipv4
-        .by_ip
-        .get_mut(&rev_ip)
-        .unwrap()
-        .expires_at = Instant::now();
-    assert!(manager.get_domain(rev_ip).is_err());
-    assert!(
-        !manager
-            .state
-            .lock()
-            .unwrap()
-            .ipv4
-            .by_domain
-            .contains_key("reverse.test")
+        manager.get_ip("long-lived.test", RecordType::A).unwrap(),
+        ip_v4
     );
     assert!(manager.get_domain(v4(0x01020304)).is_err());
 }
 
-#[tokio::test(start_paused = true)]
-async fn periodic_cleanup_removes_expired_mappings_from_creation_and_stops_on_drop() {
-    let manager = FakeIpManager::default();
-    let expired = manager.get_ip("expired.test", RecordType::A).unwrap();
-    let active = manager.get_ip("active.test", RecordType::A).unwrap();
-    let expired_v6 = manager.get_ip("expired-v6.test", RecordType::Aaaa).unwrap();
-    let active_v6 = manager.get_ip("active-v6.test", RecordType::Aaaa).unwrap();
-    {
-        let mut state = manager.state.lock().unwrap();
-        state.ipv4.by_ip.get_mut(&expired).unwrap().expires_at =
-            Instant::now() + Duration::from_secs(30);
-        state.ipv4.by_ip.get_mut(&active).unwrap().expires_at =
-            Instant::now() + Duration::from_secs(65);
-        state.ipv6.by_ip.get_mut(&expired_v6).unwrap().expires_at =
-            Instant::now() + Duration::from_secs(30);
-        state.ipv6.by_ip.get_mut(&active_v6).unwrap().expires_at =
-            Instant::now() + Duration::from_secs(65);
-    }
-
-    advance(Duration::from_secs(59)).await;
-    tokio::task::yield_now().await;
-    assert!(manager.state.lock().unwrap().ipv4.by_ip.contains(&expired));
-
-    advance(Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
-    {
-        let state = manager.state.lock().unwrap();
-        assert!(!state.ipv4.by_ip.contains(&expired));
-        assert!(!state.ipv4.by_domain.contains_key("expired.test"));
-        assert!(state.ipv4.by_ip.contains(&active));
-        assert!(!state.ipv6.by_ip.contains(&expired_v6));
-        assert!(state.ipv6.by_ip.contains(&active_v6));
-    }
-
-    let weak_state = Arc::downgrade(&manager.state);
-    let cleanup_task = manager.cleanup_task.abort_handle();
-    drop(manager);
-    tokio::task::yield_now().await;
-    assert!(cleanup_task.is_finished());
-    assert!(weak_state.upgrade().is_none());
-}
-
-#[tokio::test(start_paused = true)]
-async fn allocation_reuses_expired_entries_before_eviction() {
-    let manager = test_manager(1, 3, 1, 2);
-    let first = manager.get_ip("first", RecordType::A).unwrap();
-    let second = manager.get_ip("second", RecordType::A).unwrap();
-    manager
-        .state
-        .lock()
-        .unwrap()
-        .ipv4
-        .by_ip
-        .get_mut(&first)
-        .unwrap()
-        .expires_at = Instant::now();
-    let third = manager.get_ip("third", RecordType::A).unwrap();
-    assert_eq!(third, first);
-    assert_eq!(manager.get_domain(second).unwrap(), "second");
-    assert_eq!(manager.get_domain(third).unwrap(), "third");
-
-    let single = test_manager(1, 2, 1, 2);
-    let one = single.get_ip("first", RecordType::A).unwrap();
-    single
-        .state
-        .lock()
-        .unwrap()
-        .ipv4
-        .by_ip
-        .get_mut(&one)
-        .unwrap()
-        .expires_at = Instant::now();
-    assert_eq!(single.get_ip("second", RecordType::A).unwrap(), one);
-    assert_eq!(single.get_domain(one).unwrap(), "second");
-}
-
-#[tokio::test(start_paused = true)]
-async fn full_pool_evicts_lru_without_removing_nearly_expired_entries() {
+#[test]
+fn full_pool_evicts_lru_and_removes_domain_index() {
     let manager = test_manager(1, 3, 20, 21);
     let ipv6 = manager.get_ip("ipv6", RecordType::Aaaa).unwrap();
     let first = manager.get_ip("first", RecordType::A).unwrap();
@@ -278,19 +158,20 @@ async fn full_pool_evicts_lru_without_removing_nearly_expired_entries() {
             .by_domain
             .contains_key("second")
     );
+    assert_eq!(manager.get_domain(first).unwrap(), "first");
+    assert_eq!(manager.get_domain(third).unwrap(), "third");
 
-    manager
-        .state
-        .lock()
-        .unwrap()
-        .ipv4
-        .by_ip
-        .get_mut(&first)
-        .unwrap()
-        .expires_at = Instant::now() + Duration::from_secs(9);
     let fourth = manager.get_ip("fourth", RecordType::A).unwrap();
-    assert_eq!(fourth, third);
-    assert!(manager.state.lock().unwrap().ipv4.by_ip.contains(&first));
+    assert_eq!(fourth, first);
+    assert!(
+        !manager
+            .state
+            .lock()
+            .unwrap()
+            .ipv4
+            .by_domain
+            .contains_key("first")
+    );
     assert_eq!(ipv6, v6(20));
     assert_eq!(manager.get_domain(ipv6).unwrap(), "ipv6");
 }
@@ -326,20 +207,4 @@ async fn concurrent_lookups_keep_both_indexes_consistent() {
         assert_eq!(manager.get_domain(ip).unwrap(), domain);
     }
     assert_eq!(manager.get_domain(shared.unwrap()).unwrap(), "shared.test");
-}
-
-#[tokio::test(start_paused = true)]
-async fn cleanup_stops_gracefully_when_state_lock_is_poisoned() {
-    let mut manager = FakeIpManager::default();
-    let poisoned = Arc::clone(&manager.state);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let _state = poisoned.lock().unwrap();
-        panic!("为清理任务测试主动中毒Fake-IP状态锁");
-    }));
-
-    advance(CLEANUP_INTERVAL).await;
-    let result = timeout(Duration::from_secs(2), &mut manager.cleanup_task)
-        .await
-        .unwrap();
-    assert!(result.is_ok());
 }

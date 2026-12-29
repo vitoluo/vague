@@ -17,6 +17,7 @@ use super::*;
 use crate::SsProxyConfig;
 use crate::dns::FakeIpManager;
 use crate::outbound::SsOutbound;
+use crate::routing::RouteAction;
 use crate::tracker::{ConnectionTracker, InboundType, NetworkType};
 
 #[tokio::test]
@@ -67,14 +68,14 @@ async fn same_source_shares_physical_association_and_close_by_id_does_not_kill_s
         assert!(guard.logical.is_empty() && guard.physical.is_empty());
     }
     let cleanup = lock(&flows).stop();
-    cleanup.finish().await;
+    cleanup.finish();
     tracker.shutdown();
     ss_task.abort();
 }
 
 async fn verify_tiered_idle_timeout(flows: &Arc<Mutex<UdpFlows>>, ops: &Arc<StubUdpOps>, target_port: u16) {
     let cleanup = lock(flows).stop();
-    cleanup.finish().await;
+    cleanup.finish();
     let (probe_src, bidi_src): (SocketAddr, SocketAddr) = ("198.18.0.1:53001".parse().unwrap(), "198.18.0.1:53002".parse().unwrap());
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target_port);
     send_packet(flows, ops, &direct_decision(probe_src, dst, true), b"p").await.unwrap();
@@ -91,13 +92,13 @@ async fn verify_tiered_idle_timeout(flows: &Arc<Mutex<UdpFlows>>, ops: &Arc<Stub
         assert!(!g.logical.contains_key(&p_key.unwrap()));
         c
     };
-    cleanup_31.finish().await;
+    cleanup_31.finish();
     let cleanup_61 = lock(flows).reap_idle_at(base + Duration::from_secs(61));
     {
         let guard = lock(flows);
         assert!(guard.logical.is_empty() && guard.physical.is_empty());
     }
-    cleanup_61.finish().await;
+    cleanup_61.finish();
 }
 
 #[tokio::test]
@@ -121,7 +122,7 @@ async fn lru_eviction_enforces_per_source_128_and_global_4096_and_tiered_idle_ti
     };
     {
         let guard = lock(&flows);
-        assert_eq!(guard.per_source_lru.get(&hot_source).unwrap().len(), super::super::MAX_UDP_FLOWS_PER_SOURCE);
+        assert_eq!(guard.per_source_lru[&hot_source].len(), super::super::MAX_UDP_FLOWS_PER_SOURCE);
         assert!(!guard.logical.contains_key(&evicted));
     }
 
@@ -139,7 +140,7 @@ async fn lru_eviction_enforces_per_source_128_and_global_4096_and_tiered_idle_ti
         assert_eq!((guard.logical.len(), guard.global_lru.len()), (super::super::MAX_UDP_FLOWS_TOTAL, super::super::MAX_UDP_FLOWS_TOTAL));
     }
     let cleanup = lock(&flows).stop();
-    cleanup.finish().await;
+    cleanup.finish();
     tracker.shutdown();
 }
 
@@ -153,7 +154,7 @@ async fn continuous_downlink_without_uplink_expires_at_15s_cap() {
 
     send_packet(&flows, &ops, &direct_decision(source, dst, false), b"hello").await.unwrap();
     let key = LogicalKey { source, target: LogicalTargetKey::Ip(dst), outbound: UdpOutboundKey::Direct { ipv4: true, interface_index: 7 } };
-    let created_at = lock(&flows).logical.get(&key).unwrap().created_at;
+    let created_at = lock(&flows).logical[&key].created_at;
 
     assert!(lock(&flows).lookup_active_logical(&key, created_at + Duration::from_secs(14)).is_some());
     let cleanup = {
@@ -161,7 +162,7 @@ async fn continuous_downlink_without_uplink_expires_at_15s_cap() {
         assert!(g.lookup_active_logical(&key, created_at + Duration::from_secs(15)).is_none());
         g.reap_idle_at(created_at + Duration::from_secs(15))
     };
-    cleanup.finish().await;
+    cleanup.finish();
     assert!(lock(&flows).logical.is_empty() && tracker.snapshot().connections.is_empty());
     tracker.shutdown();
 }
@@ -179,20 +180,20 @@ async fn icmp_port_unreachable_and_missing_local_udp_socket_reap_flows() {
     send_packet(&flows, &ops, &direct_decision(src_icmp, dst, false), b"p1").await.unwrap();
     send_packet(&flows, &ops, &direct_decision(src_live, dst, false), b"p2").await.unwrap();
     let c1 = lock(&flows).close_by_source_endpoint(src_icmp);
-    c1.finish().await;
+    c1.finish();
     assert_eq!((lock(&flows).logical.len(), tracker.snapshot().connections.len()), (1, 1));
 
     let base = lock(&flows).logical.values().next().unwrap().last_uplink_instant();
     let empty = LocalUdpEndpoints::default();
     let c2 = lock(&flows).reap_missing_local_sockets(&empty, base + Duration::from_secs(1), UDP_LIVENESS_GRACE);
-    c2.finish().await;
+    c2.finish();
     assert_eq!(lock(&flows).logical.len(), 1);
     let alive = LocalUdpEndpoints::from_endpoints([(IpAddr::V4(Ipv4Addr::UNSPECIFIED), src_live.port())]);
     let c3 = lock(&flows).reap_missing_local_sockets(&alive, base + Duration::from_secs(3), UDP_LIVENESS_GRACE);
-    c3.finish().await;
+    c3.finish();
     assert_eq!(lock(&flows).logical.len(), 1);
     let c4 = lock(&flows).reap_missing_local_sockets(&empty, base + Duration::from_secs(3), UDP_LIVENESS_GRACE);
-    c4.finish().await;
+    c4.finish();
     assert!(lock(&flows).logical.is_empty() && tracker.snapshot().connections.is_empty());
 
     let (icmp_tx, icmp_rx) = mpsc::channel(8);
@@ -205,11 +206,88 @@ async fn icmp_port_unreachable_and_missing_local_udp_socket_reap_flows() {
     ops.set_local_udp_endpoints(Err(io::Error::other("simulated enum error")));
     let forwarder = tokio::spawn(run_udp_forwarder_with(
         udp_rx, Arc::new(MemorySender { sent: mpsc::unbounded_channel().0 }), ops, watch::channel(0).1,
-        TunSessionContext::new(TunSessionId::test_id(100), stop_rx), None, Some(icmp_rx), None, UdpLimits::default(), started_tx,
+        TunSessionContext::new(stop_rx), None, Some(icmp_rx), None, UdpLimits::default(), started_tx,
     ));
     started_rx.await.unwrap();
     icmp_tx.send(src_icmp).await.unwrap();
     stop_tx.send_replace(true);
     forwarder.await.unwrap().unwrap();
+    tracker.shutdown();
+}
+
+#[tokio::test]
+async fn fake_ipv6_direct_udp_keys_follow_resolved_ipv4_candidate_and_reuse_active_flow() {
+    let source: SocketAddr = "[2001:2::1]:45001".parse().unwrap();
+    let tracker = Arc::new(ConnectionTracker::new());
+    let fake_ips = Arc::new(FakeIpManager::default());
+    let fake_v6 = fake_ips
+        .get_ip("dual-udp.example", crate::dns::RecordType::Aaaa)
+        .unwrap();
+    let fake_dst = SocketAddr::new(fake_v6, 443);
+    let ops = Arc::new(StubUdpOps::new(
+        Vec::new(),
+        Arc::clone(&fake_ips),
+        Arc::clone(&tracker),
+        None,
+    ));
+    let (_stop, session) = test_session();
+    let flows = Arc::new(Mutex::new(UdpFlows::new(
+        Arc::new(MemorySender {
+            sent: mpsc::unbounded_channel().0,
+        }),
+        ops.clone(),
+        session,
+        None,
+        UdpLimits::default(),
+    )));
+
+    let mut decision = direct_decision(source, fake_dst, false);
+    decision.fake_ip = Some(fake_v6);
+    decision.decision.resolved_ips.clear();
+    decision.target = crate::outbound::OutboundTarget::Domain {
+        host: "dual-udp.example".to_owned(),
+        port: 443,
+    };
+
+    // StubUdpOps::resolve_fake_ips 返回 127.0.0.1（IPv4），物理键与逻辑键应按 IPv4 构建。
+    let now = Instant::now();
+    let (phys1, log1, cands1) =
+        super::super::forward::prepare_fake_direct_keys_for_test(&flows, ops.as_ref(), 1, &decision, "dual-udp.example", now)
+            .await
+            .unwrap();
+    assert_eq!(cands1, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    assert_eq!(
+        *lock(&ops.last_lookup_ip),
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    );
+    assert_eq!(ops.resolve_fake_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        phys1.outbound,
+        UdpOutboundKey::Direct {
+            ipv4: true,
+            interface_index: 7,
+        }
+    );
+    assert_eq!(log1.outbound, phys1.outbound);
+
+    // 登记活跃流后，再次查找应复用原键与缓存候选且不重调 resolve_fake_ips。
+    let initial_session = Some(ops.open_udp(&RouteAction::Direct).await.unwrap());
+    let (prepared, cleanup) = lock(&flows)
+        .prepare_forward(&flows, &decision, UdpFlowPath::Direct, phys1.clone(), log1.clone(), initial_session, cands1, now)
+        .unwrap();
+    cleanup.finish();
+    drop(prepared);
+
+    let (phys2, log2, cands2) =
+        super::super::forward::prepare_fake_direct_keys_for_test(&flows, ops.as_ref(), 2, &decision, "dual-udp.example", now)
+            .await
+            .unwrap();
+    assert_eq!((phys2, log2), (phys1, log1));
+    assert_eq!(cands2, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    assert_eq!(ops.resolve_fake_calls.load(Ordering::Relaxed), 1);
+
+    // 清理测试创建的物理关联与连接追踪。
+    let stop_cleanup = lock(&flows).stop();
+    stop_cleanup.finish();
     tracker.shutdown();
 }

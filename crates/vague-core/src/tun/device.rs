@@ -44,16 +44,6 @@ impl TunDevice {
         self.mtu
     }
 
-    pub fn health_probe(
-        &self,
-    ) -> impl Fn() -> tokio::task::JoinHandle<io::Result<()>> + Send + Sync + 'static {
-        let identity = self.identity.clone();
-        move || {
-            let identity = identity.clone();
-            tokio::task::spawn_blocking(move || crate::platform::tun::verify_identity(&identity))
-        }
-    }
-
     /// 获取可独立调度的 I/O 停止信号发送端。
     pub fn io_stop_handle(&self) -> tokio::sync::watch::Sender<bool> {
         self.shutdown.clone()
@@ -86,7 +76,7 @@ impl TunDevice {
                 result = self.device.recv(buffer) => result,
             };
 
-            match packet_read_progress(result, buffer.len())? {
+            match packet_read_progress(result)? {
                 Some(length) => return Ok(length),
                 None => tokio::task::yield_now().await,
             }
@@ -158,7 +148,6 @@ impl TunDevice {
             drop(device);
             #[cfg(windows)]
             {
-                drop(peer_route);
                 route_result
             }
             #[cfg(not(windows))]
@@ -176,17 +165,13 @@ enum WriteProgress {
     RetryAfterWait,
 }
 
-fn packet_read_progress(result: io::Result<usize>, capacity: usize) -> io::Result<Option<usize>> {
+fn packet_read_progress(result: io::Result<usize>) -> io::Result<Option<usize>> {
     match result {
         Ok(0) => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "TUN 设备已关闭",
         )),
-        Ok(length) if length <= capacity => Ok(Some(length)),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "TUN 设备返回超出缓冲区的报文",
-        )),
+        Ok(length) => Ok(Some(length)),
         Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
         Err(error) => Err(error),

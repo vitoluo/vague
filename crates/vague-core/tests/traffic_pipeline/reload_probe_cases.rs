@@ -103,7 +103,7 @@ async fn http_proxy_direct_tcp_failure_emits_probe_event_and_non_rule_stays_sile
     client.write_all(connect_req.as_bytes()).await.unwrap();
     assert!(read_connect_status(&mut client).await.unwrap().starts_with("HTTP/1.1 502"));
     let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
-    assert_eq!((event.inbound, event.protocol, event.destination_port, event.connection_id), (InboundType::Http, ProbeProtocol::Tcp, closed_port, None));
+    assert_eq!((event.inbound, event.protocol, event.destination_port), (vague_core::routing::InboundKind::Http, ProbeProtocol::Tcp, closed_port));
 
     pipeline.set_mode(RoutingMode::Direct);
     let mut client2 = TcpStream::connect(proxy_addr).await.unwrap();
@@ -133,7 +133,7 @@ async fn persist_five_probe_failures(pipeline: &CorePipeline, paths: &RoutingPat
     for _ in 0..5 {
         pipeline.probe().emit_event(ProbeEvent {
             target: fail_target.clone(), protocol: ProbeProtocol::Tcp, trigger: ProbeTrigger::TcpConnectFailed,
-            inbound: InboundType::Http, connection_id: None, flow_id: None, destination_port: 443, source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST), source_port: 55001,
+            inbound: vague_core::routing::InboundKind::Http, flow_id: None, destination_port: 443, source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST), source_port: 55001,
         });
         let _ = pipeline.connect_managed_tcp(&fail_decision, OutboundTarget::domain("e2e-five-fail.test", 443).unwrap(), None, fail_meta.clone(), tokio::time::Instant::now() + Duration::from_secs(2), &mut cancel_rx).await;
     }
@@ -162,15 +162,20 @@ async fn temp_probe_e2e_closes_direct_verifies_via_proxy_and_persists_five_failu
     let closed_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
     let mut client1 = TcpStream::connect(proxy_addr).await.unwrap();
     client1.write_all(format!("CONNECT e2e-pass.test:{closed_port} HTTP/1.1\r\nHost: e2e-pass.test:{closed_port}\r\n\r\n").as_bytes()).await.unwrap();
-    assert!(read_connect_status(&mut client1).await.unwrap().starts_with("HTTP/1.1 502"));
+    assert!(read_connect_status(&mut client1).await.unwrap().starts_with("HTTP/1.1 200"));
     assert!(*direct_cancel.borrow_and_update());
+    client1.write_all(b"ping\n").await.unwrap();
+    let mut first_reply = [0_u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(2), client1.read(&mut first_reply)).await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first_reply[..n]).contains(&format!("ss-tcp:GroupA:e2e-pass.test:{closed_port}")));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), verified_rx.recv()).await.unwrap().unwrap().target, ProbeTarget::Domain("e2e-pass.test".to_owned()));
+    drop(client1);
 
     let mut client2 = TcpStream::connect(proxy_addr).await.unwrap();
     client2.write_all(b"GET http://e2e-pass.test/ok HTTP/1.1\r\nHost: e2e-pass.test\r\nConnection: close\r\n\r\n").await.unwrap();
     let mut resp = Vec::new();
     client2.read_to_end(&mut resp).await.unwrap();
     assert!(String::from_utf8_lossy(&resp).contains("ss-tcp:GroupA:e2e-pass.test:80"));
-    assert_eq!(tokio::time::timeout(Duration::from_secs(2), verified_rx.recv()).await.unwrap().unwrap().target, ProbeTarget::Domain("e2e-pass.test".to_owned()));
 
     server.stop_and_wait().await;
     drop(direct_guard);
@@ -217,8 +222,13 @@ async fn verified_probe_persists_probe_and_rule_yaml_and_follows_quic_block_swit
     let closed_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
     let mut c1 = TcpStream::connect(server.local_addrs()[0]).await.unwrap();
     c1.write_all(format!("CONNECT persist.test:{closed_port} HTTP/1.1\r\nHost: persist.test:{closed_port}\r\n\r\n").as_bytes()).await.unwrap();
-    assert!(read_connect_status(&mut c1).await.unwrap().starts_with("HTTP/1.1 502"));
+    assert!(read_connect_status(&mut c1).await.unwrap().starts_with("HTTP/1.1 200"));
     let _ = tokio::time::timeout(Duration::from_secs(2), probe_rx.recv()).await.unwrap().unwrap();
+    c1.write_all(b"ping\n").await.unwrap();
+    let mut first_reply = [0_u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(2), c1.read(&mut first_reply)).await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first_reply[..n]).contains(&format!("ss-tcp:GroupA:persist.test:{closed_port}")));
+    drop(c1);
 
     let mut c2 = TcpStream::connect(server.local_addrs()[0]).await.unwrap();
     c2.write_all(b"GET http://persist.test/ok HTTP/1.1\r\nHost: persist.test\r\nConnection: close\r\n\r\n").await.unwrap();

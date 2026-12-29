@@ -9,7 +9,7 @@ use super::{
 use crate::{
     dns::{TcpDnsClassifier, TcpDnsProbe},
     inbound::tun::TunFlowDecision,
-    pipeline::ManagedTcpStream,
+    pipeline::{ManagedTcpOutcome, ManagedTcpStream},
     tun_flow::TunSessionContext,
 };
 
@@ -25,7 +25,8 @@ pub(super) async fn handle_direct_tcp(
     session: &mut TunSessionContext,
     report: &mut TcpFlowReport,
 ) {
-    let direct_prefix = if super::super::is_tun_dns_endpoint(flow.original.destination) {
+    let pools = operations.fake_ip_pools();
+    let direct_prefix = if super::super::is_tun_dns_endpoint(flow.original.destination, &pools) {
         match classify_direct_dns_prefix(operations, flow, client, session, report).await {
             DirectPrefixResult::Continue(prefix) => prefix,
             DirectPrefixResult::Handled => return,
@@ -35,10 +36,45 @@ pub(super) async fn handle_direct_tcp(
     };
 
     report.path = TcpFlowPath::Direct;
-    let Some(managed) = connect_direct_managed_tcp(operations, flow, client, session, report).await else {
+    let Some(outcome) = connect_direct_managed_tcp(operations, flow, client, session, report).await else {
         return;
     };
-    relay_tcp(client, direct_prefix, managed, None, session, report).await;
+    if let (Some(probe_deadline), Some(replay_ctx)) =
+        (outcome.direct_probe_deadline, outcome.replay_ctx)
+    {
+        let relay = crate::pipeline::relay_with_ttfb_replay(
+            &mut *client,
+            outcome.stream,
+            direct_prefix,
+            probe_deadline,
+            replay_ctx,
+            session.stop_signal(),
+        )
+        .await;
+        if relay.replayed {
+            report.path = TcpFlowPath::SsProxy;
+        }
+        report.record_client_bytes(client);
+        match relay.io_error {
+            None if relay.stopped => report.close_reason = TcpCloseReason::SessionStopped,
+            None => report.close_reason = TcpCloseReason::Completed,
+            Some(error) if error.kind() == io::ErrorKind::Interrupted && session.is_stopping() => {
+                report.close_reason = TcpCloseReason::SessionStopped;
+            }
+            Some(error) => {
+                crate::flow_log::log_io_error(
+                    Some(report.flow_id),
+                    "TUN TCP首包重放转发",
+                    &crate::flow_log::format_outbound_target(&flow.target),
+                    &error,
+                    session.is_stopping(),
+                );
+                report.record_error(TcpCloseReason::IoError, error);
+            }
+        }
+        return;
+    }
+    relay_tcp(client, direct_prefix, outcome.stream, None, session, report).await;
 }
 
 async fn classify_direct_dns_prefix(
@@ -60,10 +96,18 @@ async fn classify_direct_dns_prefix(
             result = classifier.read_next(client) => result,
         };
         match probe {
-            Ok(TcpDnsProbe::NeedMore) => continue,
+            Ok(TcpDnsProbe::NeedMore) => {}
             Ok(TcpDnsProbe::NotDns) => return DirectPrefixResult::Continue(classifier.into_buffered()),
             Ok(TcpDnsProbe::Dns) => {
-                serve_dns_session(operations, classifier, client, session, report, flow.is_excluded_dns()).await;
+                let Some(dns_session) = classifier.into_dns_session() else {
+                    report.record_client_bytes(client);
+                    report.record_error(
+                        TcpCloseReason::ClassificationFailed,
+                        io::Error::new(io::ErrorKind::InvalidData, "DNS分类器未保留首帧"),
+                    );
+                    return DirectPrefixResult::Handled;
+                };
+                serve_dns_session(operations, dns_session, client, session, report, flow.is_excluded_dns()).await;
                 return DirectPrefixResult::Handled;
             }
             Err(error) => {
@@ -81,7 +125,7 @@ async fn connect_direct_managed_tcp(
     client: &CountedClient,
     session: &mut TunSessionContext,
     report: &mut TcpFlowReport,
-) -> Option<ManagedTcpStream> {
+) -> Option<ManagedTcpOutcome> {
     let mut connect_cancel = session.stop_signal();
     tokio::select! {
         biased;
@@ -90,11 +134,11 @@ async fn connect_direct_managed_tcp(
             report.record_client_bytes(client);
             None
         }
-        result = operations.connect_managed_tcp(flow, &mut connect_cancel) => match result {
-            Ok(stream) => Some(stream),
+        result = operations.connect_managed_tcp_for_replay(flow, &mut connect_cancel) => match result {
+            Ok(outcome) => Some(outcome),
             Err(error) => {
                 crate::flow_log::log_outbound_error(
-                    Some(session.id().get()),
+                    Some(report.flow_id),
                     "TUN TCP直连建连",
                     &crate::flow_log::format_outbound_target(&flow.target),
                     &error,
@@ -125,7 +169,7 @@ pub(super) async fn relay_tcp(
     if let Some(early) = early_server_data
         && !write_early_server_data(client, &mut managed, &early, session, &mut force_close_rx, report).await
     {
-        let _ = managed.close_now().await;
+        let _ = managed.close_now();
         return;
     }
     let mut replay_client = ReplayStream::new(&mut *client, replay);
@@ -139,7 +183,6 @@ pub(super) async fn relay_tcp(
             result = crate::relay::relay_bidirectional(&mut replay_client, &mut managed) => Some(result),
         }
     };
-    let _ = replay_client;
     report.record_client_bytes(client);
     match transfer {
         None => report.close_reason = TcpCloseReason::SessionStopped,
@@ -156,7 +199,7 @@ pub(super) async fn relay_tcp(
                     crate::flow_log::format_outbound_target,
                 );
             crate::flow_log::log_io_error(
-                Some(session.id().get()),
+                Some(report.flow_id),
                 "TUN TCP转发",
                 &target,
                 &error,
@@ -168,7 +211,7 @@ pub(super) async fn relay_tcp(
     if report.close_reason == TcpCloseReason::SessionStopped {
         managed.disarm_probe_verify();
     }
-    let _ = managed.close_now().await;
+    let _ = managed.close_now();
 }
 
 async fn write_early_server_data(
@@ -200,7 +243,7 @@ async fn write_early_server_data(
         }
         Some(Err(error)) => {
             crate::flow_log::log_io_error(
-                Some(session.id().get()),
+                Some(report.flow_id),
                 "TUN TCP写首包数据",
                 &report.original.destination.to_string(),
                 &error,

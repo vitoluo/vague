@@ -12,18 +12,18 @@ mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Identity, Intent, bind_socket_to_interface, create, identity, non_session_addresses, prepare,
-    route_interface_index, verify_identity,
+    Identity, Intent, all_interface_addresses, bind_socket_to_interface, create, identity,
+    non_session_addresses, prepare, route_interface_index,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{
-    Identity, Intent, bind_socket_to_interface, create, identity, non_session_addresses, prepare,
-    route_interface_index, verify_identity,
+    Identity, Intent, all_interface_addresses, bind_socket_to_interface, create, identity,
+    non_session_addresses, prepare, route_interface_index,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{
-    Identity, Intent, bind_socket_to_interface, create, identity, non_session_addresses, prepare,
-    route_interface_index, verify_identity,
+    Identity, Intent, all_interface_addresses, bind_socket_to_interface, create, identity,
+    non_session_addresses, prepare, route_interface_index,
 };
 
 /// 创建 TUN 设备失败原因。

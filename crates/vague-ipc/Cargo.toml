@@ -1,0 +1,50 @@
+[package]
+name = "vague-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+autotests = false
+
+[features]
+default = []
+client = ["dep:interprocess", "dep:futures-util", "dep:tokio", "dep:tokio-util"]
+server = ["dep:interprocess", "dep:futures-util", "dep:tokio", "dep:tokio-util"]
+integration-tests = ["client", "server"]
+
+[dependencies]
+vague-common.workspace = true
+base64.workspace = true
+bytes.workspace = true
+postcard.workspace = true
+rand.workspace = true
+serde.workspace = true
+futures-util = { workspace = true, optional = true }
+interprocess = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true
+widestring.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+interprocess.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-util.workspace = true
+
+[[test]]
+name = "ipc"
+path = "tests/ipc.rs"
+required-features = ["integration-tests"]
+
+[[test]]
+name = "ipc_stream"
+path = "tests/ipc_stream.rs"
+required-features = ["integration-tests"]
+
+[lints]
+workspace = true

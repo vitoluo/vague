@@ -44,14 +44,15 @@ async fn reject_and_reject_drop_do_not_create_flows_and_dns_respects_tun_exclusi
     let d2 = ops.resolve(FlowEndpoints::from_udp(source, drp_dst), b"drop", Instant::now()).await.unwrap();
     let d3 = ops.resolve(FlowEndpoints::from_udp(source, exc_dns), &dns_wire, Instant::now()).await.unwrap();
     let d4 = ops.resolve(FlowEndpoints::from_udp(source, dir_dns), &dns_wire, Instant::now()).await.unwrap();
-    assert_eq!(classify_udp_path(&d1, rej_dst, b"bad"), UdpFlowPath::Rejected);
-    assert_eq!(classify_udp_path(&d2, drp_dst, b"drop"), UdpFlowPath::Dropped);
-    assert_eq!(classify_udp_path(&d3, exc_dns, &dns_wire), UdpFlowPath::Dns);
-    assert_eq!(classify_udp_path(&d4, dir_dns, &dns_wire), UdpFlowPath::Dns);
+    let pools = vague_rule::FakeIpPools::default();
+    assert_eq!(classify_udp_path(&d1, rej_dst, b"bad", &pools), UdpFlowPath::Rejected);
+    assert_eq!(classify_udp_path(&d2, drp_dst, b"drop", &pools), UdpFlowPath::Dropped);
+    assert_eq!(classify_udp_path(&d3, exc_dns, &dns_wire, &pools), UdpFlowPath::Dns);
+    assert_eq!(classify_udp_path(&d4, dir_dns, &dns_wire, &pools), UdpFlowPath::Dns);
 
     let sender = MemorySender { sent: mpsc::unbounded_channel().0 };
-    forward_dns_packet(ops.as_ref(), &sender, None, TunSessionId::test_id(1), &d3, &dns_wire, source, exc_dns).await.unwrap();
-    forward_dns_packet(ops.as_ref(), &sender, None, TunSessionId::test_id(2), &d4, &dns_wire, source, dir_dns).await.unwrap();
+    forward_dns_packet(ops.as_ref(), &sender, None, 1, &d3, &dns_wire, source, exc_dns).await.unwrap();
+    forward_dns_packet(ops.as_ref(), &sender, None, 2, &d4, &dns_wire, source, dir_dns).await.unwrap();
     assert_eq!((ops.real_dns_calls.load(Ordering::Relaxed), ops.dns_calls.load(Ordering::Relaxed)), (1, 1));
     assert!(tracker.snapshot().connections.is_empty());
     tracker.shutdown();
@@ -61,6 +62,7 @@ async fn reject_and_reject_drop_do_not_create_flows_and_dns_respects_tun_exclusi
 fn tun_dns_endpoints_take_highest_priority_and_drop_non_dns_silently() {
     let dns_wire = sample_dns_query_datagram();
     let quic_wire = sample_quic_initial_datagram();
+    let pools = vague_rule::FakeIpPools::default();
     for (src, dst) in [
         ("198.18.0.1:50001".parse().unwrap(), "198.18.0.2:53".parse().unwrap()),
         ("[2001:2::1]:50002".parse().unwrap(), "[2001:2::2]:53".parse().unwrap()),
@@ -70,8 +72,8 @@ fn tun_dns_endpoints_take_highest_priority_and_drop_non_dns_silently() {
             reject_decision(src, dst, true),
             proxy_decision(src, dst, "GLOBAL"),
         ] {
-            assert_eq!(classify_udp_path(&dec, dst, &dns_wire), UdpFlowPath::Dns);
-            assert_eq!(classify_udp_path(&dec, dst, &quic_wire), UdpFlowPath::Dropped);
+            assert_eq!(classify_udp_path(&dec, dst, &dns_wire, &pools), UdpFlowPath::Dns);
+            assert_eq!(classify_udp_path(&dec, dst, &quic_wire, &pools), UdpFlowPath::Dropped);
         }
     }
 }
@@ -110,6 +112,6 @@ async fn process_exclusion_udp_flow_skips_tracker_while_address_exclusion_tracks
 
     echo_task.await.unwrap();
     let cleanup = lock(&flows).stop();
-    cleanup.finish().await;
+    cleanup.finish();
     tracker.shutdown();
 }

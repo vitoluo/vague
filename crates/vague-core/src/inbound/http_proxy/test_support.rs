@@ -7,9 +7,8 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use anyhow::anyhow;
 use http::header;
 use http::{Method, Request};
 use http_body_util::Empty;
@@ -24,50 +23,18 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use vague_platform::socket_process::{ProcessIdentity, SocketQuery};
 
-use crate::dns::FakeIpManager;
 use crate::pipeline::CorePipeline;
-use crate::probe::{LowSpeedRegistration, LowSpeedStartMode, ProbeProtocol, ProbeTarget};
+use crate::probe::{LowSpeedRegistration, ProbeProtocol, ProbeTarget};
 use crate::routing::process_lookup::{ProcessLookupBackend, ProcessLookupCoordinator};
-use crate::routing::{
-    ActiveRouteTable, DomainResolver, IpFamily, ResolveFuture, RoutingEngine, RoutingMode,
-    RoutingPaths, TunExclusions,
-};
-use crate::tracker::{ConnectionGuard, ConnectionMeta, ConnectionTracker, InboundType, NetworkType};
+use crate::routing::{DomainResolver, RoutingMode, RoutingPaths};
+pub(crate) use crate::test_fixtures::{FailingDomainResolver, StubDomainResolver};
+use crate::tracker::{ConnectionGuard, ConnectionMeta, InboundType, NetworkType};
 
 pub const TEST_SERVER_PSK: &str = "BwcHBwcHBwcHBwcHBwcHBw==";
 pub const TEST_USER_PSK: &str = "AQEBAQEBAQEBAQEBAQEBAQ==";
 
 pub fn temp_data_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "vague_http_proxy_test_{tag}_{}_{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("ruleset")).unwrap();
-    fs::create_dir_all(dir.join("runtime")).unwrap();
-    dir
-}
-
-pub struct StubDomainResolver(pub IpAddr);
-
-impl DomainResolver for StubDomainResolver {
-    fn resolve(&self, _domain: &str, _family_hint: Option<IpFamily>) -> ResolveFuture {
-        let ip = self.0;
-        Box::pin(async move { Ok(vec![ip]) })
-    }
-}
-
-pub struct FailingDomainResolver;
-
-impl DomainResolver for FailingDomainResolver {
-    fn resolve(&self, domain: &str, _family_hint: Option<IpFamily>) -> ResolveFuture {
-        let domain = domain.to_owned();
-        Box::pin(async move { Err(anyhow!("解析失败：{domain}")) })
-    }
+    crate::test_fixtures::temp_data_dir("vague_http_proxy_test", tag)
 }
 
 pub struct CountingProcessBackend {
@@ -104,31 +71,11 @@ pub fn build_test_pipeline(
 ) -> CorePipeline {
     let paths = RoutingPaths::from_data_dir(dir);
     fs::write(&paths.rule_yaml, rules_yaml).unwrap();
-    let active_routes = ActiveRouteTable::new();
-    let fake_ips = Arc::new(FakeIpManager::default());
-    let dns = Arc::new(crate::dns::DnsResolver::with_active_routes(
-        Arc::clone(&fake_ips),
-        active_routes.clone(),
-    ));
-    let routing = RoutingEngine::new(
-        paths,
-        mode,
-        TunExclusions::default(),
-        Some(Arc::clone(&domain_resolver)),
-    );
     let process_lookup = match backend {
         Some(backend) => ProcessLookupCoordinator::with_backend(backend),
         None => ProcessLookupCoordinator::with_backend(Arc::new(CountingProcessBackend::new())),
     };
-    CorePipeline::with_components(
-        routing,
-        active_routes,
-        fake_ips,
-        dns,
-        domain_resolver,
-        process_lookup,
-        Arc::new(ConnectionTracker::new()),
-    )
+    crate::test_fixtures::build_pipeline_with_components(dir, mode, domain_resolver, process_lookup).0
 }
 
 pub fn incoming_request(method: Method, uri: &str, host: &str) -> Request<Empty<bytes::Bytes>> {
@@ -243,7 +190,7 @@ pub fn setup_deferred_http_probe(tag: &str) -> (PathBuf, CorePipeline, Connectio
     let paths = RoutingPaths::from_data_dir(&dir);
     fs::write(
         &paths.probe_config_yaml,
-        "enabled: true\nprobe_proxy: ProxyA\nconnect_timeout_seconds: 3\nlow_speed:\n  enabled: true\n  window_seconds: 3\n  direct_kb_per_second: 50\n  proxy_kb_per_second: 500\n",
+        "enabled: true\nprobe_proxy: ProxyA\nconnect_timeout_seconds: 3\nlow_speed:\n  enabled: true\n  window_seconds: 3\n  direct_kb_per_second: 50\n  proxy_speed_ratio: 3.0\n  min_proxy_kb_per_second: 50\n",
     )
     .unwrap();
     let pipeline = CorePipeline::new(paths, RoutingMode::Rule);
@@ -265,18 +212,19 @@ pub fn setup_deferred_http_probe(tag: &str) -> (PathBuf, CorePipeline, Connectio
         None,
     );
     pipeline.probe().register_low_speed(
-        guard.id(),
         LowSpeedRegistration {
             target: ProbeTarget::Domain("ka.example".to_owned()),
             protocol: ProbeProtocol::Tcp,
-            inbound: InboundType::Http,
+            inbound: crate::routing::InboundKind::Http,
             flow_id: None,
             source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             source_port: 50001,
             destination_port: 80,
+            dst_ip: None,
+            process_name: None,
+            process_path: None,
         },
-        guard.counter(),
-        LowSpeedStartMode::Deferred,
+        crate::probe::FlowTrafficCounter::new(),
     );
     (dir, pipeline, guard)
 }

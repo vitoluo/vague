@@ -1,14 +1,12 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::str::FromStr;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 use std::task::{Context, Poll};
 
-use dnsbox::{Class as WireClass, Flags, MessageBuilder, NameBuf, Rtype};
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, duplex};
 use tokio::sync::{oneshot, watch};
@@ -24,7 +22,7 @@ use crate::pipeline::{CorePipeline, ManagedTcpStream};
 use crate::routing::{DomainResolver, IpFamily, ResolveFuture, RouteAction, TrackPolicy};
 use crate::ss::{SsProxyClient, Target};
 use crate::tracker::{CloseCallback, ConnectionTracker, MaybeTrackedIo, TrackedIo};
-use crate::tun_flow::{TunSessionContext, TunSessionId};
+use crate::tun_flow::TunSessionContext;
 
 pub struct MemoryTcpFlow {
     pub source: SocketAddr,
@@ -232,7 +230,7 @@ impl TcpFlowOperations for StubTcpOps {
 
 pub fn test_tcp_session() -> (watch::Sender<bool>, TunSessionContext) {
     let (stop, receiver) = watch::channel(false);
-    (stop, TunSessionContext::new(TunSessionId::test_id(42), receiver))
+    (stop, TunSessionContext::new(receiver))
 }
 
 pub struct TestIo<S> {
@@ -278,12 +276,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TestIo<S> {
 }
 
 pub fn build_tcp_dns_frame(id: u16, domain: &str) -> Vec<u8> {
-    let name = NameBuf::from_str(domain).unwrap();
-    let mut builder = MessageBuilder::new_vec();
-    builder.set_id(id);
-    builder.set_flags(Flags::default().with_rd(true));
-    builder.push_question(&name, Rtype::A, WireClass::IN).unwrap();
-    let wire = builder.finish();
+    let wire = crate::test_fixtures::sample_dns_query(id, domain);
     let mut frame = Vec::with_capacity(2 + wire.len());
     frame.extend_from_slice(&(wire.len() as u16).to_be_bytes());
     frame.extend_from_slice(&wire);
@@ -291,15 +284,12 @@ pub fn build_tcp_dns_frame(id: u16, domain: &str) -> Vec<u8> {
 }
 
 pub fn setup_tun_probe_pipeline(tag: &str, low_speed_enabled: bool) -> (std::path::PathBuf, CorePipeline) {
-    let dir = std::env::temp_dir().join(format!("vague_tun_tcp_probe_{tag}_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("ruleset")).unwrap();
-    std::fs::create_dir_all(dir.join("runtime")).unwrap();
+    let dir = crate::test_fixtures::temp_data_dir("vague_tun_tcp_probe", tag);
     let paths = crate::routing::RoutingPaths::from_data_dir(&dir);
     std::fs::write(&paths.rule_yaml, "rules:\n  - MATCH,DIRECT\n").unwrap();
     std::fs::write(
         &paths.probe_config_yaml,
-        format!("enabled: true\nprobe_proxy: ProxyA\nconnect_timeout_seconds: 2\nlow_speed:\n  enabled: {low_speed_enabled}\n  window_seconds: 3\n  direct_kb_per_second: 50\n  proxy_kb_per_second: 500\n"),
+        format!("enabled: true\nprobe_proxy: ProxyA\nconnect_timeout_seconds: 2\nlow_speed:\n  enabled: {low_speed_enabled}\n  window_seconds: 3\n  direct_kb_per_second: 50\n  proxy_speed_ratio: 3.0\n  min_proxy_kb_per_second: 50\n"),
     )
     .unwrap();
     let pipeline = CorePipeline::new(paths, crate::routing::RoutingMode::Rule);

@@ -175,6 +175,7 @@ fn parses_linux_netlink_frames_and_proc_helpers() {
         let total = size_of::<NlMsgHdr>() + payload.len();
         let mut aligned_hdr = hdr;
         aligned_hdr.nlmsg_len = total as u32;
+        // SAFETY: `NlMsgHdr` 为 `#[repr(C)]` 纯 POD 结构体，`aligned_hdr` 在当前栈帧存活。
         let hdr_bytes = unsafe {
             std::slice::from_raw_parts((&raw const aligned_hdr).cast::<u8>(), size_of::<NlMsgHdr>())
         };
@@ -185,6 +186,7 @@ fn parses_linux_netlink_frames_and_proc_helpers() {
     }
 
     fn as_bytes<T>(val: &T) -> &[u8] {
+        // SAFETY: 仅由本测试传入 `#[repr(C)]` 纯字节布局且无未初始化填充的结构体引用。
         unsafe { std::slice::from_raw_parts((val as *const T).cast::<u8>(), size_of::<T>()) }
     }
 

@@ -28,16 +28,22 @@ use tokio::{
     time::Instant,
 };
 
-use super::body::{CancellationSignal, GATE_OPEN, GATE_WAITING, GateBody, GateControl, SessionBody};
+use super::body::{
+    CancellationSignal, GATE_OPEN, GATE_WAITING, GateBody, GateControl, ReplayableBody,
+    SessionBody, collect_replayable_body,
+};
 use super::parse::{ParsedRequest, RequestKind, header_has_token, local_response, parse_request, sanitize_response_headers};
-use super::pool::{ORIGIN_PREPARATION_BUDGET, OriginConnection, PoolKey, pool_key, send_request, target_family_hint};
+use super::origin::{
+    ORIGIN_PREPARATION_BUDGET, OriginConnection, OriginError, send_request, target_family_hint,
+    wait_optional_watch,
+};
 use super::tunnel::{TunnelTracker, run_connect_tunnel, run_http_upgrade};
 use crate::outbound::{OutboundTarget, RejectOutcome, RejectOutbound};
 use crate::pipeline::CorePipeline;
 use crate::routing::process_exclusion::FlowEndpoints;
 use crate::routing::process_lookup::ProcessInfo;
 use crate::routing::{FlowProtocol, InboundKind, IpFamily, RouteDecision, RouteRequest};
-use crate::tracker::{ConnectionGuard, ConnectionMeta, InboundType, NetworkType};
+use crate::tracker::{ConnectionMeta, InboundType, NetworkType};
 
 pub(super) const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -54,7 +60,6 @@ impl Error for DropConnectionError {}
 
 #[derive(Default)]
 pub(super) struct SessionState {
-    pub(super) origin: Option<(PoolKey, OriginConnection)>,
     pub(super) tasks: JoinSet<io::Result<()>>,
 }
 
@@ -146,7 +151,7 @@ where
         let session = Arc::clone(&session);
         move |request| {
             let session = Arc::clone(&session);
-            async move { session.handle(request).await }
+            async move { Box::pin(session.handle(request)).await }
         }
     });
     let mut builder = server_http1::Builder::new();
@@ -156,7 +161,7 @@ where
             .serve_connection(TokioIo::new(client), service)
             .with_upgrades(),
     );
-    let outcome = run_session_loop(&session, &pipeline, &mut listener_shutdown, &mut connection).await;
+    let outcome = run_session_loop(&session, &mut listener_shutdown, &mut connection).await;
     finalize_session_outcome(outcome, connection, &session, &mut listener_shutdown).await
 }
 
@@ -187,15 +192,12 @@ async fn lookup_loopback_process(
 
 async fn run_session_loop<F>(
     session: &HttpSession,
-    pipeline: &CorePipeline,
     listener_shutdown: &mut watch::Receiver<bool>,
     connection: &mut Pin<Box<F>>,
 ) -> LoopOutcome
 where
     F: std::future::Future<Output = Result<(), hyper::Error>>,
 {
-    let mut route_gen_rx = pipeline.active_routes().subscribe_generation();
-    let mut route_gen_open = true;
     loop {
         let reject_deadline = session.current_reject_deadline();
         tokio::select! {
@@ -207,14 +209,7 @@ where
             _ = sleep_until_optional(reject_deadline), if reject_deadline.is_some() => {
                 return LoopOutcome::RejectTimedOut;
             }
-            _ = session.reject_notify.notified(), if reject_deadline.is_none() => continue,
-            changed = route_gen_rx.changed(), if route_gen_open => match changed {
-                Ok(()) => {
-                    let current_gen = *route_gen_rx.borrow_and_update();
-                    session.evict_stale_origin(current_gen).await;
-                }
-                Err(_) => route_gen_open = false,
-            },
+            _ = session.reject_notify.notified(), if reject_deadline.is_none() => {}
             result = connection.as_mut() => return LoopOutcome::Finished(result),
         }
     }
@@ -229,33 +224,28 @@ async fn finalize_session_outcome<F>(
 where
     F: std::future::Future<Output = Result<(), hyper::Error>> + GracefulShutdownExt,
 {
-    match outcome {
+    let result = match outcome {
         LoopOutcome::Finished(result) => {
             drop(connection);
-            session.wait_for_tunnels(listener_shutdown).await;
-            session.close_all().await?;
-            if session.dropped_by_rule.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            result.map_err(|_| io::Error::other("HTTP 前端连接失败"))
+            result
         }
         LoopOutcome::Shutdown => {
             session.request_cancel();
             GracefulShutdownExt::graceful_shutdown(connection.as_mut());
-            let result = connection.await;
-            session.wait_for_tunnels(listener_shutdown).await;
-            session.close_all().await?;
-            if session.dropped_by_rule.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            result.map_err(|_| io::Error::other("HTTP 前端连接失败"))
+            connection.await
         }
         LoopOutcome::RejectTimedOut => {
             // 写回 403 超时后直接丢弃 hyper 连接并关闭底层流，防止卡死客户端占住协程。
             drop(connection);
-            session.close_all().await
+            return session.close_all().await;
         }
+    };
+    session.wait_for_tunnels(listener_shutdown).await;
+    session.close_all().await?;
+    if session.dropped_by_rule.load(Ordering::Acquire) {
+        return Ok(());
     }
+    result.map_err(|error| io::Error::other(format!("HTTP 前端连接失败：{error}")))
 }
 
 async fn sleep_until_optional(deadline: Option<Instant>) {
@@ -297,7 +287,7 @@ impl HttpSession {
         *self
             .reject_deadline
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn schedule_reject_timeout(&self) {
@@ -305,7 +295,7 @@ impl HttpSession {
         *self
             .reject_deadline
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(deadline);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deadline);
         self.reject_notify.notify_waiters();
     }
 
@@ -360,16 +350,13 @@ impl HttpSession {
         self: &Arc<Self>,
         mut request: Request<Incoming>,
     ) -> Result<Response<SessionBody>, DropConnectionError> {
-        let cancel = self.cancel.subscribe();
+        let mut cancel = self.cancel.subscribe();
         let permit = tokio::select! {
             permit = Arc::clone(&self.request_gate).acquire_owned() => match permit {
                 Ok(permit) => permit,
                 Err(_) => return Ok(local_response(StatusCode::BAD_GATEWAY, None, true)),
             },
-            _ = async {
-                let mut rx = self.cancel.subscribe();
-                let _ = rx.changed().await;
-            } => return Ok(local_response(StatusCode::BAD_GATEWAY, None, true)),
+            _ = cancel.changed() => return Ok(local_response(StatusCode::BAD_GATEWAY, None, true)),
         };
         let client_wants_close = header_has_token(request.headers(), header::CONNECTION, "close");
         let kind = match parse_request(&mut request) {
@@ -381,21 +368,21 @@ impl HttpSession {
             RequestKind::Connect { target } => {
                 crate::flow_log::scope_flow_id(
                     flow_id,
-                    self.handle_connect(flow_id, request, target, permit, cancel),
+                    Box::pin(self.handle_connect(flow_id, request, target, permit, cancel)),
                 )
                 .await
             }
             RequestKind::Forward(parsed) => {
                 crate::flow_log::scope_flow_id(
                     flow_id,
-                    self.handle_forward(
+                    Box::pin(self.handle_forward(
                         flow_id,
                         request,
                         parsed,
                         client_wants_close,
                         permit,
                         cancel,
-                    ),
+                    )),
                 )
                 .await
             }
@@ -429,9 +416,9 @@ impl HttpSession {
         }
         let deadline = Instant::now() + ORIGIN_PREPARATION_BUDGET;
         let meta = self.build_connection_meta(&target, &decision);
-        let managed = match self
+        let outcome = match self
             .pipeline
-            .connect_managed_tcp(
+            .connect_managed_tcp_for_replay(
                 &decision,
                 target.clone(),
                 target_family_hint(&target),
@@ -441,7 +428,7 @@ impl HttpSession {
             )
             .await
         {
-            Ok(managed) => managed,
+            Ok(outcome) => outcome,
             Err(error) => {
                 crate::flow_log::log_outbound_error(
                     Some(flow_id),
@@ -453,8 +440,14 @@ impl HttpSession {
                 return Ok(local_response(StatusCode::BAD_GATEWAY, permit.take(), true));
             }
         };
-        self.spawn_tunnel(run_connect_tunnel(upgrade::on(&mut request), managed, cancel))
-            .await;
+        self.spawn_tunnel(run_connect_tunnel(
+            upgrade::on(&mut request),
+            outcome.stream,
+            outcome.direct_probe_deadline,
+            outcome.replay_ctx,
+            cancel,
+        ))
+        .await;
         Ok(local_response(StatusCode::OK, permit.take(), false))
     }
 
@@ -481,82 +474,226 @@ impl HttpSession {
         if let Some(res) = self.check_reject(&decision, &mut permit) {
             return res;
         }
-        let key = pool_key(&parsed, decision.action.clone(), self.pipeline.active_routes().generation());
-        let origin = match self
-            .take_origin(&key, &parsed, &decision, self.tls_config.as_ref(), &mut cancel)
-            .await
-        {
-            Ok(origin) => origin,
-            Err(error) => {
-                crate::flow_log::log_io_error(
-                    Some(flow_id),
-                    "HTTP上游连接准备",
-                    &target_label,
-                    &error,
-                    *cancel.borrow(),
-                );
-                return Ok(local_response(StatusCode::BAD_GATEWAY, permit.take(), true));
-            }
-        };
-        let conn_id = origin.guard.as_ref().map(ConnectionGuard::id);
+        let original_deadline = Instant::now() + ORIGIN_PREPARATION_BUDGET;
         let expects_continue = header_has_token(request.headers(), header::EXPECT, "100-continue")
             && !request.body().is_end_stream();
         let client_upgrade = parsed.is_upgrade.then(|| upgrade::on(&mut request));
-        let (gate, upstream_request) = build_upstream_gate_request(request, expects_continue, &parsed);
-        let Some((response, origin)) = self
-            .await_upstream_response(flow_id, &target_label, origin, upstream_request, conn_id, &mut cancel)
+        let (replay_parts, buffered_body, gate, upstream_request) = if expects_continue
+            || parsed.is_upgrade
+        {
+            let (gate, req) = build_upstream_gate_request(request, expects_continue, &parsed);
+            (None, None, Some(gate), req)
+        } else {
+            let (parts, incoming) = request.into_parts();
+            let Some((buffered, body)) = collect_replayable_body(
+                incoming,
+                parsed.request_trailer_blocklist.clone(),
+                crate::pipeline::FIRST_PACKET_BUFFER_LIMIT,
+                &mut cancel,
+            )
             .await
-        else {
-            return Ok(local_response(StatusCode::BAD_GATEWAY, permit.take(), true));
+            else {
+                return Ok(local_response(StatusCode::BAD_GATEWAY, permit.take(), true));
+            };
+            let replay_parts = buffered.as_ref().map(|_| parts.clone());
+            (replay_parts, buffered, None, Request::from_parts(parts, body))
         };
-        let final_before_body = expects_continue && gate.is_waiting();
-        if final_before_body {
+
+        let (response, origin, final_before_body) = match self
+            .execute_forward_attempt(
+                &parsed,
+                &decision,
+                original_deadline,
+                upstream_request,
+                gate.as_ref(),
+                expects_continue,
+                &mut cancel,
+            )
+            .await
+        {
+            Ok(ok) => ok,
+            Err(origin_err) => {
+                if matches!(origin_err, OriginError::ProbeTimeout(_)) {
+                    self.emit_http_timeout_event(&parsed);
+                }
+                let retryable_err = match origin_err {
+                    OriginError::ProbeTimeout(_) => true,
+                    OriginError::TrackerClosed(reason) => {
+                        !matches!(reason, Some(crate::tracker::CloseReason::Manual))
+                    }
+                    _ => false,
+                };
+                let can_replay =
+                    retryable_err && buffered_body.is_some() && replay_parts.is_some();
+                if can_replay
+                    && let Some(probe_target) = crate::probe::extract_probe_target(&parsed.target)
+                    && self.pipeline.temp_probe_arc().has_temp_route(&probe_target)
+                    && let Some(probe_group) = self.pipeline.temp_probe_arc().effective_probe_group()
+                    && let (Some(parts), Some(bytes)) = (replay_parts, buffered_body)
+                {
+                    let proxy_decision =
+                        crate::pipeline::build_temp_probe_decision(&decision, probe_group);
+                    let replay_deadline =
+                        crate::pipeline::compute_replay_deadline(original_deadline);
+                    let replay_req = Request::from_parts(
+                        parts,
+                        ReplayableBody::Buffered {
+                            data: (!bytes.is_empty()).then_some(bytes),
+                        },
+                    );
+                    match self
+                        .execute_forward_attempt(
+                            &parsed,
+                            &proxy_decision,
+                            replay_deadline,
+                            replay_req,
+                            None,
+                            false,
+                            &mut cancel,
+                        )
+                        .await
+                    {
+                        Ok(ok) => ok,
+                        Err(retry_err) => {
+                            if !*cancel.borrow() {
+                                self.pipeline.temp_probe_arc().on_dial_failed(&probe_target);
+                            }
+                            let io_err = retry_err.into_io_error();
+                            crate::flow_log::log_io_error(
+                                Some(flow_id),
+                                "HTTP上游重放失败",
+                                &target_label,
+                                &io_err,
+                                *cancel.borrow(),
+                            );
+                            return Ok(local_response(StatusCode::BAD_GATEWAY, permit.take(), true));
+                        }
+                    }
+                } else {
+                    let io_err = origin_err.into_io_error();
+                    crate::flow_log::log_io_error(
+                        Some(flow_id),
+                        "HTTP上游请求失败",
+                        &target_label,
+                        &io_err,
+                        *cancel.borrow(),
+                    );
+                    return Ok(local_response(StatusCode::BAD_GATEWAY, permit.take(), true));
+                }
+            }
+        };
+
+        if let Some(gate) = gate
+            && final_before_body
+        {
             gate.finish_without_body();
         }
-        if response.status() == StatusCode::SWITCHING_PROTOCOLS && parsed.is_upgrade {
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS
+            && let Some(client_upgrade) = client_upgrade
+        {
             return Ok(self
-                .handle_upgrade_response(response, client_upgrade, origin, conn_id, permit, cancel)
+                .handle_upgrade_response(response, client_upgrade, origin, permit, cancel)
                 .await);
         }
         Ok(self
-            .finalize_forward_response(response, key, origin, conn_id, final_before_body, parsed.is_upgrade, client_wants_close, permit)
+            .finalize_forward_response(response, origin, final_before_body, client_wants_close, permit)
             .await)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "单次 HTTP 转发尝试需携带解析结果、路由决策、截止时间、请求与取消信号"
+    )]
+    async fn execute_forward_attempt(
+        &self,
+        parsed: &ParsedRequest,
+        decision: &RouteDecision,
+        deadline: Instant,
+        upstream_request: Request<ReplayableBody>,
+        gate: Option<&Arc<GateControl>>,
+        expects_continue: bool,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(Response<Incoming>, OriginConnection, bool), OriginError> {
+        let (origin, _effective_deadline, direct_probe_deadline) = self
+            .connect_origin(parsed, decision, self.tls_config.as_ref(), deadline, cancel)
+            .await?;
+        let (response, origin) = self
+            .await_upstream_response(origin, upstream_request, direct_probe_deadline, cancel)
+            .await?;
+        let final_before_body = expects_continue && gate.is_some_and(|g| g.is_waiting());
+        Ok((response, origin, final_before_body))
+    }
+
+    fn emit_http_timeout_event(&self, parsed: &ParsedRequest) {
+        let Some(probe_target) = crate::probe::extract_probe_target(&parsed.target) else {
+            return;
+        };
+        self.pipeline.probe().emit_event(crate::probe::ProbeEvent {
+            target: probe_target,
+            protocol: crate::probe::ProbeProtocol::Tcp,
+            trigger: crate::probe::ProbeTrigger::TcpConnectTimeout,
+            inbound: crate::routing::InboundKind::Http,
+            flow_id: crate::flow_log::current_flow_id(),
+            destination_port: parsed.target.port(),
+            source_ip: self.client_addr.ip(),
+            source_port: self.client_addr.port(),
+        });
     }
 
     async fn await_upstream_response(
         &self,
-        flow_id: u64,
-        target: &str,
         mut origin: OriginConnection,
-        upstream_request: Request<GateBody>,
-        conn_id: Option<u64>,
+        upstream_request: Request<ReplayableBody>,
+        direct_probe_deadline: Option<Instant>,
         cancel: &mut watch::Receiver<bool>,
-    ) -> Option<(Response<Incoming>, OriginConnection)> {
-        if let Some(id) = conn_id {
-            self.pipeline.probe().begin_transfer(id);
-            self.pipeline.temp_probe().begin_transfer(id);
-        }
-        tokio::select! {
-            changed = cancel.changed() => {
-                let _ = changed;
-                self.end_transfer_if_tracked(conn_id);
-                let _ = origin.close_cancelled().await;
-                None
-            }
-            response = send_request(&mut origin, upstream_request) => match response {
-                Ok(response) => Some((response, origin)),
-                Err(error) => {
-                    crate::flow_log::log_io_error(
-                        Some(flow_id),
-                        "HTTP上游响应等待",
-                        target,
-                        &error,
-                        *cancel.borrow(),
-                    );
-                    self.end_transfer_if_tracked(conn_id);
-                    let _ = origin.close().await;
-                    None
+    ) -> Result<(Response<Incoming>, OriginConnection), OriginError> {
+        let mut tracker_cancel = origin
+            .guard
+            .as_ref()
+            .map(crate::tracker::ConnectionGuard::cancel_signal);
+        let response_fut = send_request(&mut origin, upstream_request);
+        let outcome = match direct_probe_deadline {
+            Some(probe_deadline) => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.changed() => Err(OriginError::SessionCancelled),
+                    _ = wait_optional_watch(&mut tracker_cancel), if tracker_cancel.is_some() => {
+                        Err(OriginError::TrackerClosed(
+                            origin.guard.as_ref().and_then(crate::tracker::ConnectionGuard::close_reason),
+                        ))
+                    }
+                    res = tokio::time::timeout_at(probe_deadline, response_fut) => match res {
+                        Ok(Ok(response)) => Ok(response),
+                        Ok(Err(err)) => Err(OriginError::OtherIo(err)),
+                        Err(_) => Err(OriginError::ProbeTimeout(io::Error::new(io::ErrorKind::TimedOut, "HTTP上游响应超时"))),
+                    }
                 }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.changed() => Err(OriginError::SessionCancelled),
+                    _ = wait_optional_watch(&mut tracker_cancel), if tracker_cancel.is_some() => {
+                        Err(OriginError::TrackerClosed(
+                            origin.guard.as_ref().and_then(crate::tracker::ConnectionGuard::close_reason),
+                        ))
+                    }
+                    res = response_fut => res.map_err(OriginError::OtherIo),
+                }
+            }
+        };
+        match outcome {
+            Ok(response) => Ok((response, origin)),
+            Err(err) => {
+                if matches!(
+                    err,
+                    OriginError::SessionCancelled | OriginError::TrackerClosed(_)
+                ) {
+                    let _ = origin.close_cancelled().await;
+                } else {
+                    let _ = origin.close().await;
+                }
+                Err(err)
             }
         }
     }
@@ -564,17 +701,11 @@ impl HttpSession {
     async fn handle_upgrade_response(
         self: &Arc<Self>,
         mut response: Response<Incoming>,
-        client_upgrade: Option<OnUpgrade>,
+        client_upgrade: OnUpgrade,
         mut origin: OriginConnection,
-        conn_id: Option<u64>,
         mut permit: Option<OwnedSemaphorePermit>,
         cancel: watch::Receiver<bool>,
     ) -> Response<SessionBody> {
-        let Some(client_upgrade) = client_upgrade else {
-            self.end_transfer_if_tracked(conn_id);
-            let _ = origin.close_cancelled().await;
-            return local_response(StatusCode::BAD_GATEWAY, permit.take(), true);
-        };
         let upstream_upgrade = upgrade::on(&mut response);
         let (mut parts, body) = response.into_parts();
         drop(body);
@@ -588,39 +719,23 @@ impl HttpSession {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn finalize_forward_response(
         &self,
         response: Response<Incoming>,
-        key: PoolKey,
         origin: OriginConnection,
-        conn_id: Option<u64>,
         final_before_body: bool,
-        is_upgrade: bool,
         client_wants_close: bool,
         mut permit: Option<OwnedSemaphorePermit>,
     ) -> Response<SessionBody> {
         let (mut parts, response_body) = response.into_parts();
         let origin_wants_close = header_has_token(&parts.headers, header::CONNECTION, "close");
         let response_trailer_blocklist = sanitize_response_headers(&mut parts.headers, false);
-        let keep_origin = !final_before_body
-            && !is_upgrade
-            && !client_wants_close
-            && !origin_wants_close
-            && self.is_origin_reusable(&key, &origin);
         if final_before_body || client_wants_close || origin_wants_close {
             parts.headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
-        let close_signal = if keep_origin {
-            self.put_origin(key, origin).await;
-            None
-        } else {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            self.spawn_close_after_body(origin, receiver).await;
-            Some(sender)
-        };
-        let probe_transfer_end =
-            conn_id.map(|id| (self.pipeline.probe_arc(), self.pipeline.temp_probe_arc(), id));
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.spawn_close_after_body(origin, receiver).await;
+        let close_signal = Some(sender);
         Response::from_parts(
             parts,
             SessionBody::incoming(
@@ -629,16 +744,8 @@ impl HttpSession {
                 permit.take(),
                 close_signal,
                 Some(Arc::clone(&self.cancellation)),
-                probe_transfer_end,
             ),
         )
-    }
-
-    fn end_transfer_if_tracked(&self, conn_id: Option<u64>) {
-        if let Some(id) = conn_id {
-            self.pipeline.probe().end_transfer(id);
-            self.pipeline.temp_probe().end_transfer(id);
-        }
     }
 
     pub(super) fn build_connection_meta(
@@ -670,16 +777,11 @@ impl HttpSession {
 
     async fn close_all(&self) -> io::Result<()> {
         self.request_cancel();
-        let (origin, mut tasks) = {
+        let mut tasks = {
             let mut state = self.state.lock().await;
-            (state.origin.take(), std::mem::take(&mut state.tasks))
+            std::mem::take(&mut state.tasks)
         };
         let mut error = None;
-        if let Some((_, origin)) = origin
-            && let Err(close_error) = origin.close_cancelled().await
-        {
-            error.get_or_insert(close_error);
-        }
         while let Some(result) = tasks.join_next().await {
             match result {
                 Ok(Ok(())) => {}
@@ -700,19 +802,19 @@ fn build_upstream_gate_request(
     request: Request<Incoming>,
     expects_continue: bool,
     parsed: &ParsedRequest,
-) -> (Arc<GateControl>, Request<GateBody>) {
+) -> (Arc<GateControl>, Request<ReplayableBody>) {
     let gate = Arc::new(GateControl::new(if expects_continue {
         GATE_WAITING
     } else {
         GATE_OPEN
     }));
     let (parts, incoming) = request.into_parts();
-    let body = GateBody::new(
+    let body = ReplayableBody::Gate(GateBody::new(
         incoming,
         Arc::clone(&gate),
         expects_continue,
         parsed.request_trailer_blocklist.clone(),
-    );
+    ));
     let mut upstream_request = Request::from_parts(parts, body);
     if expects_continue {
         upstream_request.headers_mut().remove(header::CONTENT_LENGTH);

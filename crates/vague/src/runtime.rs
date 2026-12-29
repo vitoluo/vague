@@ -1,8 +1,7 @@
 use std::any::Any;
-use std::panic::{self, AssertUnwindSafe};
+use std::panic;
 use std::sync::OnceLock;
 
-use futures_util::FutureExt;
 use tokio::runtime::{Builder, Runtime};
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -12,9 +11,13 @@ const RUNTIME_WORKER_THREADS: usize = 2;
 // 共享运行时的阻塞任务线程上限，避免桌面端长期保留过大的线程池。
 const RUNTIME_MAX_BLOCKING_THREADS: usize = 8;
 
+#[expect(
+    clippy::panic,
+    reason = "共享 Tokio 运行时初始化失败无法继续运行"
+)]
 fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
-        install_abort_panic_hook();
+        install_panic_hook();
         Builder::new_multi_thread()
             .worker_threads(RUNTIME_WORKER_THREADS)
             .max_blocking_threads(RUNTIME_MAX_BLOCKING_THREADS)
@@ -37,8 +40,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
     }
 }
 
-#[cfg(panic = "abort")]
-fn install_abort_panic_hook() {
+fn install_panic_hook() {
     let previous = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         let message = panic_message(info.payload());
@@ -55,27 +57,17 @@ fn install_abort_panic_hook() {
     }));
 }
 
-#[cfg(not(panic = "abort"))]
-fn install_abort_panic_hook() {}
-
-fn resume_panic(task_kind: &str, payload: Box<dyn Any + Send>) -> ! {
-    let message = panic_message(payload.as_ref());
-    crate::log::error(format_args!("{task_kind}发生 panic：{message}"));
-    panic::resume_unwind(payload)
-}
-
 /// 在共享运行时上阻塞执行异步任务。
 pub fn block<F: std::future::Future>(future: F) -> F::Output {
-    let result = panic::catch_unwind(AssertUnwindSafe(
-        || match tokio::runtime::Handle::try_current() {
-            Ok(handle) => handle.block_on(future),
-            Err(_) => runtime().block_on(future),
-        },
-    ));
-    match result {
-        Ok(output) => output,
-        Err(payload) => resume_panic("阻塞异步任务", payload),
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(future),
+        Err(_) => runtime().block_on(future),
     }
+}
+
+/// 返回共享 Tokio 运行时的克隆句柄（供非 Tokio 主线程显式传参）。
+pub(crate) fn handle() -> tokio::runtime::Handle {
+    runtime().handle().clone()
 }
 
 /// 将异步任务提交到共享运行时。
@@ -84,12 +76,7 @@ where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    runtime().spawn(async move {
-        match AssertUnwindSafe(future).catch_unwind().await {
-            Ok(output) => output,
-            Err(payload) => resume_panic("异步任务", payload),
-        }
-    })
+    runtime().spawn(future)
 }
 
 /// 将阻塞任务提交到共享运行时的阻塞任务池。
@@ -98,8 +85,5 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    runtime().spawn_blocking(move || match panic::catch_unwind(AssertUnwindSafe(task)) {
-        Ok(output) => output,
-        Err(payload) => resume_panic("阻塞任务", payload),
-    })
+    runtime().spawn_blocking(task)
 }

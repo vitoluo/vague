@@ -18,7 +18,8 @@ pub fn load_or_create_key(
     match load_platform_key(key_file, expected_len) {
         Ok(key) => Ok(key),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let key = generate_checked(expected_len, generate)?;
+            let key = generate();
+            validate_key_len(&key, expected_len)?;
             save_platform_key(key_file, &key)?;
             Ok(key)
         }
@@ -40,57 +41,6 @@ fn validate_key_len(key: &[u8], expected_len: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn generate_checked(
-    expected_len: usize,
-    generate: impl FnOnce() -> Vec<u8>,
-) -> io::Result<Vec<u8>> {
-    let key = generate();
-    validate_key_len(&key, expected_len)?;
-    Ok(key)
-}
-
-fn ensure_parent_dir(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn write_key_file(key_file: &Path, key: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-
-    ensure_parent_dir(key_file)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(key_file)?;
-        file.write_all(key)?;
-        file.sync_all()?;
-        fs::set_permissions(key_file, fs::Permissions::from_mode(0o600))?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(key_file)?;
-        file.write_all(key)?;
-        file.sync_all()?;
-        Ok(())
-    }
-}
-
 #[cfg(target_os = "windows")]
 mod windows_dpapi {
     use std::ptr;
@@ -105,6 +55,7 @@ mod windows_dpapi {
     impl Drop for LocalMemGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: `self.0` 为 DPAPI 返回的非空 `LocalAlloc` 缓冲区句柄，仅在 `Drop` 中释放一次。
                 unsafe {
                     LocalFree(self.0);
                 }
@@ -123,6 +74,7 @@ mod windows_dpapi {
             cbData: 0,
             pbData: ptr::null_mut(),
         };
+        // SAFETY: `in_blob` 指向当前调用期间存活的 `plaintext` 切片，`out_blob` 为栈上可写输出结构体。
         let ok = unsafe {
             CryptProtectData(
                 &in_blob,
@@ -138,6 +90,7 @@ mod windows_dpapi {
             return Err(std::io::Error::last_os_error());
         }
         let _guard = LocalMemGuard(out_blob.pbData.cast());
+        // SAFETY: `CryptProtectData` 成功返回，`out_blob.pbData` 在 `_guard` 释放前含 `cbData` 个可读字节。
         let slice =
             unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
         Ok(slice.to_vec())
@@ -154,6 +107,7 @@ mod windows_dpapi {
             cbData: 0,
             pbData: ptr::null_mut(),
         };
+        // SAFETY: `in_blob` 指向当前调用期间存活的 `ciphertext` 切片，`out_blob` 为栈上可写输出结构体。
         let ok = unsafe {
             CryptUnprotectData(
                 &in_blob,
@@ -169,6 +123,7 @@ mod windows_dpapi {
             return Err(std::io::Error::last_os_error());
         }
         let _guard = LocalMemGuard(out_blob.pbData.cast());
+        // SAFETY: `CryptUnprotectData` 成功返回，`out_blob.pbData` 在 `_guard` 释放前含 `cbData` 个可读字节。
         let slice =
             unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
         Ok(slice.to_vec())
@@ -186,25 +141,19 @@ fn load_platform_key(key_file: &Path, expected_len: usize) -> io::Result<Vec<u8>
 #[cfg(target_os = "windows")]
 fn save_platform_key(key_file: &Path, key: &[u8]) -> io::Result<()> {
     let protected = windows_dpapi::protect(key)?;
-    ensure_parent_dir(key_file)?;
-    fs::write(key_file, protected)
+    vague_common::fs::atomic_write_file(key_file, &protected, Some(0o600))
 }
 
 #[cfg(not(target_os = "windows"))]
 fn load_platform_key(key_file: &Path, expected_len: usize) -> io::Result<Vec<u8>> {
     let key = fs::read(key_file)?;
     validate_key_len(&key, expected_len)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(key_file, fs::Permissions::from_mode(0o600))?;
-    }
     Ok(key)
 }
 
 #[cfg(not(target_os = "windows"))]
 fn save_platform_key(key_file: &Path, key: &[u8]) -> io::Result<()> {
-    write_key_file(key_file, key)
+    vague_common::fs::atomic_write_file(key_file, key, Some(0o600))
 }
 
 #[cfg(test)]

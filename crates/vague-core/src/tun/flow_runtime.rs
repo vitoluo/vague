@@ -160,7 +160,10 @@ pub async fn run_tun_flows_with_core_control(
 }
 
 /// 运行 TUN 流量服务，并接收入向 ICMP 端口清理与出向 ICMP 反向注入通道。
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "TUN 运行时启动需显式传入队列、观察者、会话上下文、限制与 ICMP 通道"
+)]
 pub async fn run_tun_flows_with_core_control_and_icmp(
     mut tcp_stack: TcpStack,
     udp_stack: UdpStack,
@@ -178,7 +181,7 @@ pub async fn run_tun_flows_with_core_control_and_icmp(
     let (ss_revision_tx, ss_revision_rx) = watch::channel(current_input.revision);
     let (stop_sender, stop_receiver) = watch::channel(false);
     let accepting_session = external_session.clone();
-    let session = TunSessionContext::new(external_session.id(), stop_receiver);
+    let session = TunSessionContext::new(stop_receiver);
 
     let (udp_receiver, udp_sender) = udp_stack.split();
     let (udp_started_sender, udp_started_receiver) = oneshot::channel();
@@ -204,7 +207,7 @@ pub async fn run_tun_flows_with_core_control_and_icmp(
     }
 
     let mut tcp_tasks = JoinSet::new();
-    let mut tcp_task_sessions = HashMap::<Id, crate::tun_flow::TunSessionId>::new();
+    let mut tcp_task_flows = HashMap::<Id, u64>::new();
     let mut service_error = if udp_started {
         None
     } else {
@@ -251,21 +254,18 @@ pub async fn run_tun_flows_with_core_control_and_icmp(
                     if let Some(joined) = joined {
                         match joined {
                             Ok((task_id, _)) => {
-                                tcp_task_sessions.remove(&task_id);
+                                tcp_task_flows.remove(&task_id);
                             }
                             Err(error) => {
-                                let flow_session = tcp_task_sessions
-                                    .remove(&error.id())
-                                    .unwrap_or_else(|| session.id());
+                                let flow_id = tcp_task_flows.remove(&error.id());
+                                let fid_label = crate::flow_log::flow_id_label(flow_id);
                                 if !error.is_cancelled() {
                                     crate::log::error(format_args!(
-                                        "TUN TCP处理任务异常结束 session={}：{error}",
-                                        flow_session,
+                                        "TUN TCP处理任务异常结束 flow_id={fid_label}：{error}",
                                     ));
                                     if service_error.is_none() {
                                         service_error = Some(io::Error::other(format!(
-                                            "TUN TCP处理任务异常结束 session={}：{error}",
-                                            flow_session,
+                                            "TUN TCP处理任务异常结束 flow_id={fid_label}：{error}",
                                         )));
                                     }
                                 }
@@ -276,30 +276,29 @@ pub async fn run_tun_flows_with_core_control_and_icmp(
                 accepted = tcp_stack.accept() => {
                     match accepted {
                         Ok(stream) => {
-                            let flow_session = session.new_flow();
-                            core_control.signal_ready();
+                            let flow_id = crate::flow_log::next_flow_id();
+                            let flow_session = session.clone();
                             if !accepts_new_flows(&accepting_session) {
                                 break;
                             }
                             let flow_pipeline = pipeline.clone();
-                            let flow_session_id = flow_session.id();
                             let task_id = tcp_tasks.spawn(crate::flow_log::scope_flow_id(
-                                flow_session_id.get(),
+                                flow_id,
                                 async move {
                                     let _ = forward_tcp_with_pipeline(
                                         stream,
+                                        flow_id,
                                         flow_session,
                                         &flow_pipeline,
                                     )
                                     .await;
                                 },
                             ));
-                            tcp_task_sessions.insert(task_id.id(), flow_session_id);
+                            tcp_task_flows.insert(task_id.id(), flow_id);
                         }
                         Err(error) => {
                             crate::log::error(format_args!(
-                                "TUN TCP接入失败 tun_runtime={} error_kind={:?}：{error}",
-                                session.id(),
+                                "TUN TCP接入失败 error_kind={:?}：{error}",
                                 error.kind(),
                             ));
                             service_error = Some(error);
@@ -313,7 +312,6 @@ pub async fn run_tun_flows_with_core_control_and_icmp(
 
     stop_flows(
         &stop_sender,
-        &pipeline,
         udp_task,
         udp_finished,
         &mut tcp_tasks,
@@ -323,7 +321,6 @@ pub async fn run_tun_flows_with_core_control_and_icmp(
 
 fn stop_flows(
     stop_sender: &watch::Sender<bool>,
-    pipeline: &CorePipeline,
     udp_task: JoinHandle<io::Result<()>>,
     udp_finished: bool,
     tcp_tasks: &mut JoinSet<()>,
@@ -331,7 +328,6 @@ fn stop_flows(
 ) -> io::Result<()> {
     // 仅通知本 TUN 服务停止信号，不强行全局停止共享 CorePipeline；
     // 若由 core_unavailable 驱动停机，SS 停止已由 mark_core_unavailable 处理。
-    let _ = pipeline;
     stop_sender.send_replace(true);
     if !udp_finished {
         drop(udp_task);

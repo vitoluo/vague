@@ -5,13 +5,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 
-use crate::app::config::AppConfig;
-use crate::app::crypto;
-use crate::consts::{CONFIGS_DIR, RULE_YAML_PATH, RUNTIME_DIR};
+use crate::config::app_config::AppConfig;
+use crate::config::crypto;
+use crate::consts::{CLASH_DATA_DIR, CONFIGS_DIR, RULE_YAML_PATH};
 
+use crate::config::proxy_config::DnsConfig;
 use super::controlled::managed_dns_value;
 use super::test_support::{build_candidate, enabled_entry, setup_root_dirs};
-use super::validate::validate_final_config;
 use super::{ControlledListener, ControllerEndpoint, RuntimeCandidate, SensitiveString, merge_config};
 
 fn prepare_merge_order_fixture(root: &std::path::Path) {
@@ -46,7 +46,7 @@ fn assert_merge_order_candidate(root: &std::path::Path, candidate: &RuntimeCandi
         assert!(value.get(key).is_none());
     }
     assert_eq!(value["external-controller"].as_str(), Some("127.0.0.1:7891"));
-    assert!(!root.join(RUNTIME_DIR).join("config.yaml").exists());
+    assert!(!root.join(CLASH_DATA_DIR).join("config.yaml").exists());
     // 确认合并阶段仅在内存提取过滤后的规则，不提前覆写磁盘 data/rule.yaml。
     assert!(!root.join(RULE_YAML_PATH).exists());
     assert_eq!(candidate.rule_yaml_path(), root.join(RULE_YAML_PATH));
@@ -74,12 +74,6 @@ fn merge_order_and_removal_are_applied() {
             .push(enabled_entry(format!("{CONFIGS_DIR}/c0.yaml"), 5));
         let candidate = build_candidate(&root, &cfg, 7890);
         assert_merge_order_candidate(&root, &candidate);
-
-        let mut invalid: Value = serde_saphyr::from_str(candidate.yaml()).unwrap();
-        invalid["interface-name"] = Value::String("eth0".to_string());
-        assert!(
-            validate_final_config(&invalid, candidate.listener(), candidate.controller()).is_err()
-        );
     });
 }
 
@@ -104,7 +98,7 @@ fn config_sort_merges_in_ascending_order() {
 fn merge_strips_tun_dns_rules_and_rule_providers_and_forces_controlled_fields() {
     let root = setup_root_dirs(
         "tun",
-        "external-ui: ui\nmode: global\ngeodata-mode: false\ngeo-auto-update: false\ndns:\n  enable: true\ntun:\n  enable: true\nrule-providers:\n  ads:\n    type: http\n    behavior: domain\nrules:\n  - DOMAIN,tampered.example,DIRECT\n",
+        "external-ui: ui\nmode: global\ngeodata-mode: false\ngeo-auto-update: false\ngeo-update-interval: 24\ngeox-url:\n  geoip: https://example.com/geoip.dat\ndns:\n  enable: true\ntun:\n  enable: true\nrule-providers:\n  ads:\n    type: http\n    behavior: domain\nrules:\n  - DOMAIN,tampered.example,DIRECT\n",
     );
 
     let mut cfg = AppConfig::default();
@@ -112,11 +106,18 @@ fn merge_strips_tun_dns_rules_and_rule_providers_and_forces_controlled_fields() 
     let output = build_candidate(&root, &cfg, 7890);
     let value: Value = serde_saphyr::from_str(output.yaml()).unwrap();
     assert_eq!(value["mode"].as_str(), Some("rule"));
-    assert_eq!(value["geodata-mode"].as_bool(), Some(true));
-    assert_eq!(value["geo-auto-update"].as_bool(), Some(true));
+    for key in [
+        "geodata-mode",
+        "geo-auto-update",
+        "geo-update-interval",
+        "geox-url",
+    ] {
+        assert!(value.get(key).is_none(), "托管合并应移除键 {key}");
+    }
+    assert_eq!(value["geodata-loader"].as_str(), Some("memconservative"));
     assert_eq!(value["allow-lan"].as_bool(), Some(false));
     assert!(value.get("tun").is_none());
-    assert_eq!(value["dns"], managed_dns_value());
+    assert_eq!(value["dns"], managed_dns_value(&DnsConfig::default()));
     assert!(value.get("rule-providers").is_none());
     assert_eq!(
         value["rules"],
@@ -142,13 +143,13 @@ fn normalizes_all_inbound_settings_after_merge() {
     assert!(value.get("bind-address").is_none());
     assert_eq!(value["allow-lan"].as_bool(), Some(false));
     assert!(value.get("tun").is_none());
-    assert_eq!(value["dns"], managed_dns_value());
+    assert_eq!(value["dns"], managed_dns_value(&DnsConfig::default()));
 }
 
 #[test]
 fn runtime_candidate_is_memory_only_and_does_not_touch_legacy_file() {
     let root = setup_root_dirs("memory_runtime", "external-ui: ui\n");
-    let legacy_path = root.join(RUNTIME_DIR).join("config.yaml");
+    let legacy_path = root.join(CLASH_DATA_DIR).join("config.yaml");
     fs::write(&legacy_path, "user-owned-old-runtime-file\n").unwrap();
     let before = fs::read(&legacy_path).unwrap();
 
@@ -321,23 +322,19 @@ fn merge_config_failure_preserves_existing_rule_yaml() {
 }
 
 #[test]
-fn merged_mihomo_yaml_preserves_kebab_case_log_level_and_ipv6() {
-    let root = setup_root_dirs("clash_log_level_kebab", "external-ui: ui\n");
-    let mut cfg = AppConfig::default();
-    cfg.settings.clash.log_level = crate::app::config::LogLevel::Warning;
-    cfg.settings.clash.ipv6 = false;
-
-    let candidate = build_candidate(&root, &cfg, 18913);
-    let value: Value = serde_saphyr::from_str(candidate.yaml()).unwrap();
-    assert_eq!(value["log-level"].as_str(), Some("warning"));
-    assert_eq!(value["ipv6"].as_bool(), Some(false));
-    assert!(value.get("log_level").is_none());
+fn merged_mihomo_yaml_preserves_source_log_level_and_ipv6() {
+    let root = setup_root_dirs("log_level_preserve", "log-level: \" WARNING \"\nipv6: true\n");
+    let candidate = build_candidate(&root, &AppConfig::default(), 18914);
+    let yaml: Value = serde_saphyr::from_str(candidate.yaml()).unwrap();
+    assert_eq!(yaml["log-level"].as_str(), Some(" WARNING "));
+    assert_eq!(yaml["ipv6"].as_bool(), Some(true));
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn merge_skips_probe_group_injection_when_no_members_exist() {
     let root = setup_root_dirs("no_probe_members", "external-ui: ui\n");
-    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("data").join("ruleset")).unwrap();
     let probe_content = "payload:\n  - DOMAIN,keep-on-disk.test\n";
     fs::write(root.join(crate::consts::PROBE_YAML_PATH), probe_content).unwrap();
 
@@ -358,7 +355,7 @@ fn merge_skips_probe_group_injection_when_no_members_exist() {
 #[test]
 fn merge_injects_probe_ruleset_only_when_probe_yaml_has_valid_rules() {
     let root = setup_root_dirs("probe_rule_inject", "external-ui: ui\n");
-    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("data").join("ruleset")).unwrap();
     fs::write(
         root.join(CONFIGS_DIR).join("sub.yaml"),
         "proxies:\n  - name: NodeA\n    type: direct\nrules:\n  - MATCH,DIRECT\n",
@@ -398,7 +395,29 @@ fn merge_injects_probe_ruleset_only_when_probe_yaml_has_valid_rules() {
     );
     assert_eq!(
         rule_val["rule-providers"]["probe_proxy"]["path"],
-        "../probe.yaml"
+        "probe.yaml"
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn managed_dns_value_outputs_custom_nameservers() {
+    let dns = DnsConfig {
+        default_dns: vec!["223.5.5.5".to_owned(), "[2402:4e00::]".to_owned()],
+        polluted_dns: vec!["1.1.1.1".to_owned()],
+        clash_ech_dns: vec!["https://dns.alidns.com/dns-query".to_owned()],
+        direct_domains: vec!["GEOSITE,cn".to_owned()],
+        polluted_domains: Vec::new(),
+        outbound_priority: vague_rule::OutboundPriority::PreferIpv4,
+    };
+    let val = managed_dns_value(&dns);
+    assert_eq!(val["enable"], serde_json::json!(true));
+    assert_eq!(
+        val["nameserver"],
+        serde_json::json!(["223.5.5.5", "[2402:4e00::]"])
+    );
+    assert_eq!(
+        val["proxy-server-nameserver"],
+        serde_json::json!(["https://dns.alidns.com/dns-query"])
+    );
 }

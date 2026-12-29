@@ -128,14 +128,6 @@ fn list_local_udp_endpoints_impl() -> io::Result<LocalUdpEndpoints> {
     macos::list_local_udp_endpoints()
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-fn list_local_udp_endpoints_impl() -> io::Result<LocalUdpEndpoints> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "当前平台不支持枚举本地 UDP 端点",
-    ))
-}
-
 #[cfg(target_os = "windows")]
 fn lookup_socket_processes_impl(
     queries: &[SocketQuery],
@@ -157,16 +149,6 @@ fn lookup_socket_processes_impl(
     macos::lookup_socket_processes(queries)
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-fn lookup_socket_processes_impl(
-    _queries: &[SocketQuery],
-) -> io::Result<Vec<Option<ProcessIdentity>>> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "当前平台不支持原生 socket 进程归属查询",
-    ))
-}
-
 pub(crate) fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
@@ -174,19 +156,16 @@ pub(crate) fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
-pub(crate) fn is_valid_name(name: &str) -> bool {
+pub fn is_valid_name(name: &str) -> bool {
     let trimmed = name.trim();
     !trimmed.is_empty() && !trimmed.contains('\u{fffd}') && !trimmed.eq_ignore_ascii_case("Unknown")
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 pub(crate) fn extract_file_name(raw_path: &str) -> Option<String> {
     let file_name = Path::new(raw_path).file_name()?.to_str()?;
     is_valid_name(file_name).then(|| file_name.to_owned())
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MatchSlot<T> {
     Unmatched,
@@ -195,11 +174,9 @@ enum MatchSlot<T> {
     Exact(T),
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 type TcpTuple = ((IpAddr, u16), (IpAddr, u16));
 
 /// 跨平台共享的批量 socket 匹配索引，按 `Exact > UdpV4Wildcard > UdpV6Wildcard` 结算优先级。
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 pub(crate) struct BatchMatcher<T: Copy> {
     slots: Vec<MatchSlot<T>>,
     tcp_exact: HashMap<TcpTuple, Vec<usize>>,
@@ -219,7 +196,6 @@ pub(crate) struct BatchMatcher<T: Copy> {
     exact_remaining: usize,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 impl<T: Copy> BatchMatcher<T> {
     pub(crate) fn new(queries: &[SocketQuery]) -> Self {
         let mut tcp_exact: HashMap<TcpTuple, Vec<usize>> = HashMap::new();
@@ -375,8 +351,10 @@ impl<T: Copy> BatchMatcher<T> {
             return;
         };
         for &index in indices {
-            if !matches!(self.slots[index], MatchSlot::Exact(_)) {
-                self.slots[index] = MatchSlot::Exact(value);
+            if let Some(slot) = self.slots.get_mut(index)
+                && !matches!(slot, MatchSlot::Exact(_))
+            {
+                *slot = MatchSlot::Exact(value);
                 self.exact_remaining -= 1;
             }
         }
@@ -387,8 +365,10 @@ impl<T: Copy> BatchMatcher<T> {
         let port = local.port();
         if let Some(indices) = self.udp_exact.get(&(local_ip, port)) {
             for &index in indices {
-                if !matches!(self.slots[index], MatchSlot::Exact(_)) {
-                    self.slots[index] = MatchSlot::Exact(value);
+                if let Some(slot) = self.slots.get_mut(index)
+                    && !matches!(slot, MatchSlot::Exact(_))
+                {
+                    *slot = MatchSlot::Exact(value);
                     self.exact_remaining -= 1;
                 }
             }
@@ -396,26 +376,29 @@ impl<T: Copy> BatchMatcher<T> {
         if local_ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
             if let Some(indices) = self.udp_v4_non_wildcard_by_port.get(&port) {
                 for &index in indices {
-                    if matches!(
-                        self.slots[index],
-                        MatchSlot::Unmatched | MatchSlot::UdpV6Wildcard(_)
-                    ) {
-                        self.slots[index] = MatchSlot::UdpV4Wildcard(value);
+                    if let Some(slot) = self.slots.get_mut(index)
+                        && matches!(slot, MatchSlot::Unmatched | MatchSlot::UdpV6Wildcard(_))
+                    {
+                        *slot = MatchSlot::UdpV4Wildcard(value);
                     }
                 }
             }
         } else if local_ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
             if let Some(indices) = self.udp_v4_non_wildcard_by_port.get(&port) {
                 for &index in indices {
-                    if matches!(self.slots[index], MatchSlot::Unmatched) {
-                        self.slots[index] = MatchSlot::UdpV6Wildcard(value);
+                    if let Some(slot) = self.slots.get_mut(index)
+                        && matches!(slot, MatchSlot::Unmatched)
+                    {
+                        *slot = MatchSlot::UdpV6Wildcard(value);
                     }
                 }
             }
             if let Some(indices) = self.udp_v6_non_wildcard_by_port.get(&port) {
                 for &index in indices {
-                    if matches!(self.slots[index], MatchSlot::Unmatched) {
-                        self.slots[index] = MatchSlot::UdpV6Wildcard(value);
+                    if let Some(slot) = self.slots.get_mut(index)
+                        && matches!(slot, MatchSlot::Unmatched)
+                    {
+                        *slot = MatchSlot::UdpV6Wildcard(value);
                     }
                 }
             }
@@ -429,9 +412,11 @@ impl<T: Copy> BatchMatcher<T> {
 
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn has_unmatched_ipv4_tcp(&self) -> bool {
-        self.ipv4_tcp_slots
-            .iter()
-            .any(|&index| !matches!(self.slots[index], MatchSlot::Exact(_)))
+        self.ipv4_tcp_slots.iter().any(|&index| {
+            self.slots
+                .get(index)
+                .is_some_and(|slot| !matches!(slot, MatchSlot::Exact(_)))
+        })
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux", test))]
@@ -439,7 +424,11 @@ impl<T: Copy> BatchMatcher<T> {
         self.udp_v4_non_wildcard_by_port
             .values()
             .flatten()
-            .any(|&index| matches!(self.slots[index], MatchSlot::Unmatched))
+            .any(|&index| {
+                self.slots
+                    .get(index)
+                    .is_some_and(|slot| matches!(slot, MatchSlot::Unmatched))
+            })
     }
 
     pub(crate) fn finish(self) -> Vec<Option<T>> {

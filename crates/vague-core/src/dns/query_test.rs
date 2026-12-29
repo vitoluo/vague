@@ -21,7 +21,8 @@ pub(crate) fn resolver_with_backend(
         fake_ips,
         active_routes: ActiveRouteTable::new(),
         cache: Arc::new(DnsCache::new()),
-        server: FIXED_DNS,
+        split_state: Arc::new(ArcSwap::from_pointee(DnsSplitState::single_server(FIXED_DNS))),
+        ip_runtime: Arc::new(IpRuntimeState::default()),
     }
 }
 
@@ -44,7 +45,7 @@ fn formats_dns_result_fields_and_answer_records() {
     response_wire.extend_from_slice(&opt);
     let upstream = "8.8.8.8:53".parse().unwrap();
     let log = format_dns_result_log(
-        Some(TunSessionId::test_id(42)),
+        Some(42),
         &request,
         &response_wire,
         DnsResponseSource::Upstream(upstream),
@@ -52,7 +53,7 @@ fn formats_dns_result_fields_and_answer_records() {
     )
     .unwrap();
 
-    assert!(log.contains("session=42 qname=example.com qtype=A qclass=IN"));
+    assert!(log.contains("flow_id=42 status=ok qname=example.com qtype=A qclass=IN"));
     assert!(log.contains("rcode=NOERROR ancount=1 edns_version=0 udp_payload_size=1232"));
     assert!(log.contains("server=8.8.8.8:53 latency_ms=12"));
     assert!(log.contains("answers=\"example.com. 300 IN A 93.184.216.34\""));
@@ -103,7 +104,7 @@ fn test_resolver(fake_ips: Arc<FakeIpManager>, calls: Arc<AtomicUsize>, ttl: u32
                 )?,
                 _ => {}
             }
-            Ok(builder.finish())
+            Ok((FIXED_DNS, builder.finish()))
         }) as QueryFuture
     })
 }
@@ -262,7 +263,15 @@ async fn tsig_wire_query_uses_the_prebound_socket_and_preserves_request_bytes() 
             false,
             move |request_wire, deadline| {
                 Box::pin(async move {
-                    exchange_prebound_udp(socket, upstream_address, &request_wire, deadline).await
+                    let wire = exchange_prebound_udp(
+                        socket,
+                        upstream_address,
+                        &request_wire,
+                        deadline,
+                        false,
+                    )
+                    .await?;
+                    Ok((upstream_address, wire))
                 }) as QueryFuture
             },
             None,

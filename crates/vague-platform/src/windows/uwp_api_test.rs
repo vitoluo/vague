@@ -36,17 +36,21 @@ fn copy_sid_rejects_invalid_sid_before_copying() {
     let mut sid = vec![0u8; 8 + 15 * 4];
     sid[0] = 2;
 
-    // sid 缓冲区在调用期间有效，测试数据故意不是合法 SID。
+    // SAFETY: `sid` 缓冲区在调用期间有效，测试数据故意不是合法 SID。
     let error =
         unsafe { copy_sid(sid.as_mut_ptr().cast::<c_void>()) }.expect_err("无效 SID 应被拒绝");
 
-    assert!(error.contains("UWP SID 无效"));
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("UWP SID 无效"));
 }
 
 #[test]
 fn read_utf16_stops_at_the_scan_limit() {
     let value = vec![b'x' as u16; MAX_UTF16_LENGTH];
 
-    // value 含完整扫描上限长度的可读 UTF-16 单元，且没有提前终止符。
-    assert_eq!(unsafe { read_utf16(value.as_ptr()) }, None);
+    assert_eq!(
+        // SAFETY: `value` 含完整扫描上限长度的可读 UTF-16 单元，且没有提前终止符。
+        unsafe { read_utf16(value.as_ptr()) },
+        None
+    );
 }

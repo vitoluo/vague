@@ -9,14 +9,14 @@ static ACTIVE_HTTP_PROXY_ADDR: RwLock<Option<SocketAddr>> = RwLock::new(None);
 pub(crate) fn active_http_proxy_addr() -> Option<SocketAddr> {
     *ACTIVE_HTTP_PROXY_ADDR
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// 更新当前生效的本地 HTTP 代理监听地址供内部出站请求复用。
 pub(crate) fn set_active_http_proxy_addr(addr: Option<SocketAddr>) {
     *ACTIVE_HTTP_PROXY_ADDR
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = addr;
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = addr;
 }
 
 use bytes::Bytes;
@@ -26,7 +26,6 @@ use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use rustls_platform_verifier::BuilderVerifierExt;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -64,7 +63,7 @@ fn platform_tls_config() -> Result<Arc<rustls::ClientConfig>, Error> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .and_then(|builder| builder.with_platform_verifier())
+            .and_then(rustls_platform_verifier::BuilderVerifierExt::with_platform_verifier)
             .map(|builder| Arc::new(builder.with_no_client_auth()))
             .map_err(|error| error.to_string())
     }) {
@@ -73,11 +72,14 @@ fn platform_tls_config() -> Result<Arc<rustls::ClientConfig>, Error> {
     }
 }
 
-fn server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>, Error> {
-    let unwrapped = host
-        .strip_prefix('[')
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
-        .unwrap_or(host);
+        .unwrap_or(host)
+}
+
+fn server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>, Error> {
+    let unwrapped = strip_ipv6_brackets(host);
     if let Ok(address) = unwrapped.parse::<IpAddr>() {
         return Ok(rustls::pki_types::ServerName::IpAddress(address.into()));
     }
@@ -156,8 +158,7 @@ fn build_uri(url: &str, query: Option<&[(&str, &str)]>) -> Result<Uri, Error> {
     let existing = parts
         .path_and_query
         .as_ref()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
+        .map_or("/", |pq| pq.as_str());
     let mut combined = existing.to_owned();
     let mut separator = if existing.contains('?') { '&' } else { '?' };
     for &(key, value) in params {
@@ -173,17 +174,21 @@ fn build_uri(url: &str, query: Option<&[(&str, &str)]>) -> Result<Uri, Error> {
     Uri::from_parts(parts).map_err(|_| Error::Request("重建请求 URL 失败".to_owned()))
 }
 
-fn host_header_value(uri: &Uri) -> Result<String, Error> {
-    let host = uri
-        .host()
-        .ok_or_else(|| Error::Request("请求 URL 缺少主机名".to_owned()))?;
-    Ok(match uri.port_u16() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    })
+struct ConnectTarget<'a> {
+    is_https: bool,
+    uri_host: &'a str,
+    connect_host: &'a str,
+    port: u16,
 }
 
-fn connect_target(uri: &Uri) -> Result<(bool, String, u16), Error> {
+fn host_header_value(uri: &Uri, uri_host: &str) -> String {
+    match uri.port_u16() {
+        Some(port) => format!("{uri_host}:{port}"),
+        None => uri_host.to_owned(),
+    }
+}
+
+fn connect_target(uri: &Uri) -> Result<ConnectTarget<'_>, Error> {
     let scheme = uri
         .scheme()
         .map(Scheme::as_str)
@@ -195,16 +200,17 @@ fn connect_target(uri: &Uri) -> Result<(bool, String, u16), Error> {
     } else {
         return Err(Error::Request(format!("不支持的 URL 协议：{scheme}")));
     };
-    let host = uri
+    let uri_host = uri
         .host()
         .ok_or_else(|| Error::Request("请求 URL 缺少主机名".to_owned()))?;
-    let unwrapped = host
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-        .unwrap_or(host)
-        .to_owned();
+    let connect_host = strip_ipv6_brackets(uri_host);
     let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
-    Ok((is_https, unwrapped, port))
+    Ok(ConnectTarget {
+        is_https,
+        uri_host,
+        connect_host,
+        port,
+    })
 }
 
 /// 判断目标是否为本机回环地址（如 `localhost` / `127.0.0.1` / `::1`），回环目标直连不走代理。
@@ -212,10 +218,7 @@ fn is_loopback_target(uri: &Uri) -> bool {
     let Some(host) = uri.host() else {
         return false;
     };
-    let unwrapped = host
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-        .unwrap_or(host);
+    let unwrapped = strip_ipv6_brackets(host);
     if unwrapped.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -232,13 +235,6 @@ fn select_proxy_for_uri(
         return None;
     }
     proxy_override.unwrap_or_else(active_http_proxy_addr)
-}
-
-fn connect_authority(uri: &Uri, port: u16) -> Result<String, Error> {
-    let host = uri
-        .host()
-        .ok_or_else(|| Error::Request("请求 URL 缺少主机名".to_owned()))?;
-    Ok(format!("{host}:{port}"))
 }
 
 async fn establish_http_connect_tunnel(
@@ -301,49 +297,39 @@ async fn establish_http_connect_tunnel(
 async fn connect_stream(
     uri: &Uri,
     proxy_override: Option<Option<SocketAddr>>,
-) -> Result<(Box<dyn AsyncStream>, bool), Error> {
-    let (is_https, connect_host, port) = connect_target(uri)?;
+) -> Result<(Box<dyn AsyncStream>, bool, &str), Error> {
+    let target = connect_target(uri)?;
     let safe_url = sanitize_uri(uri);
-    if let Some(proxy_addr) = select_proxy_for_uri(uri, proxy_override) {
+    let tcp = if let Some(proxy_addr) = select_proxy_for_uri(uri, proxy_override) {
         let mut tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(proxy_addr))
             .await
             .map_err(|_| Error::Request(format!("连接本地代理 {proxy_addr} 超时")))?
             .map_err(|error| Error::Request(format!("连接本地代理 {proxy_addr} 失败：{error}")))?;
-        if !is_https {
-            return Ok((Box::new(tcp), true));
+        if !target.is_https {
+            return Ok((Box::new(tcp), true, target.uri_host));
         }
-        let authority = connect_authority(uri, port)?;
+        let authority = format!("{}:{}", target.uri_host, target.port);
         establish_http_connect_tunnel(&mut tcp, &authority, &safe_url).await?;
-        let tls_host = uri
-            .host()
-            .ok_or_else(|| Error::Request("请求 URL 缺少主机名".to_owned()))?;
-        let connector = TlsConnector::from(platform_tls_config()?);
-        let tls = connector
-            .connect(server_name(tls_host)?, tcp)
-            .await
-            .map_err(|error| Error::Request(format!("TLS 握手 {safe_url} 失败：{error}")))?;
-        return Ok((Box::new(tls), false));
-    }
+        tcp
+    } else {
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            TcpStream::connect((target.connect_host, target.port)),
+        )
+        .await
+        .map_err(|_| Error::Request(format!("连接 {safe_url} 超时")))?
+        .map_err(|error| Error::Request(format!("连接 {safe_url} 失败：{error}")))?
+    };
 
-    let tcp = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((connect_host.as_str(), port)),
-    )
-    .await
-    .map_err(|_| Error::Request(format!("连接 {safe_url} 超时")))?
-    .map_err(|error| Error::Request(format!("连接 {safe_url} 失败：{error}")))?;
-    if !is_https {
-        return Ok((Box::new(tcp), false));
+    if !target.is_https {
+        return Ok((Box::new(tcp), false, target.uri_host));
     }
-    let tls_host = uri
-        .host()
-        .ok_or_else(|| Error::Request("请求 URL 缺少主机名".to_owned()))?;
     let connector = TlsConnector::from(platform_tls_config()?);
     let tls = connector
-        .connect(server_name(tls_host)?, tcp)
+        .connect(server_name(target.uri_host)?, tcp)
         .await
         .map_err(|error| Error::Request(format!("TLS 握手 {safe_url} 失败：{error}")))?;
-    Ok((Box::new(tls), false))
+    Ok((Box::new(tls), false, target.uri_host))
 }
 
 fn resolve_redirect(base: &Uri, location: &str) -> Result<Uri, Error> {
@@ -375,8 +361,7 @@ fn resolve_redirect(base: &Uri, location: &str) -> Result<Uri, Error> {
     }
     let path_str = if location.is_empty() {
         base.path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/")
+            .map_or("/", |pq| pq.as_str())
             .to_owned()
     } else if location.starts_with('/') {
         location.to_owned()
@@ -421,7 +406,7 @@ async fn send_once(
     proxy_override: Option<Option<SocketAddr>>,
 ) -> Result<(StatusCode, http::HeaderMap, Bytes), Error> {
     let safe_url = sanitize_uri(uri);
-    let (stream, via_http_proxy_plain) = connect_stream(uri, proxy_override).await?;
+    let (stream, via_http_proxy_plain, uri_host) = connect_stream(uri, proxy_override).await?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|error| Error::Request(format!("HTTP 握手 {safe_url} 失败：{error}")))?;
@@ -429,8 +414,8 @@ async fn send_once(
         let _ = connection.await;
     });
 
-    let host_header = host_header_value(uri)?;
-    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    let host_header = host_header_value(uri, uri_host);
+    let path_and_query = uri.path_and_query().map_or("/", |pq| pq.as_str());
     let target_owned;
     let target = if via_http_proxy_plain {
         target_owned = format!("http://{host_header}{path_and_query}");
@@ -488,13 +473,10 @@ async fn send_following_redirects(
     tokio::time::timeout(total_timeout, async move {
         let mut current = build_uri(url, query)?;
         let mut auth = authorization;
-        for hop in 0..=MAX_REDIRECTS {
+        for _ in 0..=MAX_REDIRECTS {
             let (status, headers, body) =
                 send_once(Method::GET, &current, auth, None, proxy_override).await?;
             if is_redirect_status(status) {
-                if hop == MAX_REDIRECTS {
-                    return Err(Error::Request("HTTP 重定向次数过多".to_owned()));
-                }
                 let Some(location) = headers
                     .get(header::LOCATION)
                     .and_then(|value| value.to_str().ok())

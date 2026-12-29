@@ -1,25 +1,25 @@
 use std::{
     net::IpAddr,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, Weak, atomic::Ordering},
     time::Duration,
 };
 
 use tokio::{sync::oneshot, time::Instant};
 
-use super::forward::PreparedUdpForward;
-use super::logical::LogicalUdpFlow;
-use super::{UdpFlowOperations, UdpFlowPath, lock};
+use super::forward::{PreparedUdpForward, dispatch_datagram};
+use super::logical::{LogicalUdpFlow, UdpFlows};
+use super::{LogicalKey, UdpFlowOperations, UdpFlowPath, lock};
 use crate::{
     TunSessionContext,
     inbound::tun::TunFlowDecision,
     outbound::OutboundError,
-    pipeline::is_dial_probe_failure,
+    pipeline::{REPLAY_MIN_BUDGET, is_dial_probe_failure},
     probe::{
-        LowSpeedRegistration, LowSpeedStartMode, ProbeEvent, ProbeProtocol, ProbeTarget,
-        ProbeTrigger, ProxyVerifyToken, extract_probe_target,
+        LowSpeedRegistration, ProbeEvent, ProbeProtocol, ProbeTarget, ProbeTrigger,
+        ProxyVerifyToken, extract_probe_target,
     },
-    routing::{InboundKind, MatchSource, RoutingMode, protocol},
-    tracker::{InboundType, NetworkType, TrafficCounter},
+    routing::{InboundKind, MatchSource, RouteAction, RoutingMode, protocol},
+    tracker::NetworkType,
 };
 
 #[derive(Clone)]
@@ -57,12 +57,17 @@ pub(super) struct QuicProbeState {
     pub(super) initial_sent: bool,
     pub(super) timeout_started: bool,
     pub(super) low_speed_registered: bool,
-    pub(super) has_inbound: bool,
-    pub(super) closed: bool,
     pub(super) timeout_cancel: Option<oneshot::Sender<()>>,
     pub(super) proxy_verify_token: Option<ProxyVerifyToken>,
     pub(super) proxy_in_flight_initials: u32,
     pub(super) proxy_initial_sent: bool,
+    pub(super) cached_initial: Option<(TunFlowDecision, Vec<u8>)>,
+}
+
+pub(super) struct QuicReplayContext {
+    pub(super) logical_key: LogicalKey,
+    pub(super) flows: Weak<Mutex<UdpFlows>>,
+    pub(super) session: TunSessionContext,
 }
 
 pub(super) enum ProxyQuicCommit {
@@ -92,22 +97,30 @@ impl PreparedUdpForward {
             return false;
         };
         let meta = decision.connection_meta(NetworkType::Udp);
-        let input = crate::probe::detector::match_input_from_meta(&target, &meta);
+        let input = crate::probe::detector::build_match_input(
+            &target,
+            meta.destination_ip,
+            meta.process_name.as_deref(),
+            meta.process_path.as_deref(),
+        );
         let flow_id = crate::flow_log::current_flow_id();
         if detector.is_skipped_input(&target, &input) {
             crate::flow_log::log_probe_skip(flow_id, "TUN", "UDP", &target);
             return false;
         }
-        self.logical.mark_quic_initial_in_flight(QuicProbeContext {
-            flow_id,
-            target,
-            destination_port: decision.target.port(),
-            source_ip: decision.original.source.ip(),
-            source_port: decision.original.source.port(),
-            dst_ip: meta.destination_ip,
-            process_name: meta.process_name,
-            process_path: meta.process_path,
-        });
+        self.logical.mark_quic_initial_in_flight(
+            QuicProbeContext {
+                flow_id,
+                target,
+                destination_port: decision.target.port(),
+                source_ip: decision.original.source.ip(),
+                source_port: decision.original.source.port(),
+                dst_ip: meta.destination_ip,
+                process_name: meta.process_name,
+                process_path: meta.process_path,
+            },
+            Some((decision.clone(), payload.to_vec())),
+        );
         true
     }
 
@@ -123,6 +136,11 @@ impl PreparedUdpForward {
                     Arc::clone(&self.operations),
                     ctx,
                     cancel_rx,
+                    Some(QuicReplayContext {
+                        logical_key: self.logical_key.clone(),
+                        flows: self.flows_weak.clone(),
+                        session: self.session.clone(),
+                    }),
                 );
             }
         }
@@ -171,16 +189,9 @@ impl PreparedUdpForward {
         ) else {
             return;
         };
-        let baseline_bytes = self
-            .logical
-            .counter
-            .as_ref()
-            .map_or(0, TrafficCounter::current_download);
         let Some(token) = temp_probe.begin_proxy_conn(
             &probe_target,
-            self.logical.tracker_id,
-            self.logical.counter.clone(),
-            LowSpeedStartMode::Immediate { baseline_bytes },
+            Some(self.logical.flow_counter.clone()),
         ) else {
             return;
         };
@@ -201,28 +212,23 @@ pub(super) fn register_quic_low_speed(
     operations: &dyn UdpFlowOperations,
     ctx: QuicProbeContext,
 ) {
-    let (Some(detector), Some(conn_id), Some(counter)) = (
-        operations.probe_detector(),
-        logical.tracker_id,
-        logical.counter.as_ref(),
-    ) else {
+    let Some(detector) = operations.probe_detector() else {
         return;
     };
     detector.register_low_speed(
-        conn_id,
         LowSpeedRegistration {
             flow_id: ctx.flow_id,
             target: ctx.target,
             protocol: ProbeProtocol::Quic,
-            inbound: InboundType::Tun,
+            inbound: InboundKind::Tun,
             source_ip: ctx.source_ip,
             source_port: ctx.source_port,
             destination_port: ctx.destination_port,
+            dst_ip: ctx.dst_ip,
+            process_name: ctx.process_name,
+            process_path: ctx.process_path,
         },
-        counter.clone(),
-        LowSpeedStartMode::Immediate {
-            baseline_bytes: counter.current_download(),
-        },
+        logical.flow_counter.clone(),
     );
 }
 
@@ -231,8 +237,10 @@ pub(super) fn spawn_quic_timeout(
     operations: Arc<dyn UdpFlowOperations>,
     ctx: QuicProbeContext,
     cancel_rx: oneshot::Receiver<()>,
+    replay_ctx: Option<QuicReplayContext>,
 ) {
     let Some(detector) = operations.probe_detector() else {
+        let _ = logical.take_cached_initial();
         return;
     };
     let timeout = Duration::from_secs(u64::from(detector.config().connect_timeout_seconds));
@@ -241,7 +249,10 @@ pub(super) fn spawn_quic_timeout(
     let task = async move {
         tokio::select! {
             biased;
-            _ = cancel_rx => return,
+            _ = cancel_rx => {
+                let _ = logical.take_cached_initial();
+                return;
+            }
             _ = tokio::time::sleep_until(deadline) => {}
         }
         if logical.closed.load(Ordering::Acquire)
@@ -250,24 +261,93 @@ pub(super) fn spawn_quic_timeout(
             || !detector.config().enabled
             || detector.is_skipped_input(&ctx.target, &ctx.match_input())
         {
+            let _ = logical.take_cached_initial();
             return;
         }
+        // 在 emit_event 之前先取出缓存，防止同步 close_direct_hook -> close_quic_probe 提前清空。
+        let cached = logical.take_cached_initial();
         detector.emit_event(ProbeEvent {
             flow_id,
-            target: ctx.target,
+            target: ctx.target.clone(),
             protocol: ProbeProtocol::Quic,
             trigger: ProbeTrigger::QuicInitialTimeout,
-            inbound: InboundType::Tun,
-            connection_id: logical.tracker_id,
+            inbound: InboundKind::Tun,
             destination_port: ctx.destination_port,
             source_ip: ctx.source_ip,
             source_port: ctx.source_port,
         });
+        let (Some((original_decision, payload)), Some(replay_ctx)) = (cached, replay_ctx) else {
+            return;
+        };
+        replay_quic_initial_via_temp_probe(
+            &operations,
+            &ctx.target,
+            flow_id.unwrap_or(0),
+            original_decision,
+            payload,
+            replay_ctx,
+        )
+        .await;
     };
     if let Some(fid) = flow_id {
         tokio::spawn(crate::flow_log::scope_flow_id(fid, task));
     } else {
         tokio::spawn(task);
+    }
+}
+
+async fn replay_quic_initial_via_temp_probe(
+    operations: &Arc<dyn UdpFlowOperations>,
+    target: &ProbeTarget,
+    flow_id: u64,
+    original_decision: TunFlowDecision,
+    payload: Vec<u8>,
+    replay_ctx: QuicReplayContext,
+) {
+    if replay_ctx.session.is_stopping() {
+        return;
+    }
+    let Some(temp_probe) = operations.temp_probe() else {
+        return;
+    };
+    if !temp_probe.has_temp_route(target) {
+        return;
+    }
+    let Some(probe_group) = temp_probe.effective_probe_group() else {
+        return;
+    };
+    let Some(flows_arc) = replay_ctx.flows.upgrade() else {
+        return;
+    };
+    let cleanup = lock(&flows_arc).close_by_logical_key(&replay_ctx.logical_key);
+    cleanup.finish();
+
+    let mut proxy_decision = original_decision;
+    proxy_decision.decision.action = RouteAction::Proxy(probe_group.clone());
+    proxy_decision.decision.source = MatchSource::TempProbe;
+    proxy_decision.decision.rule_type = "TEMP-PROBE".to_owned();
+    proxy_decision.decision.rule_payload.clear();
+    proxy_decision.decision.outbound = probe_group;
+    proxy_decision.deadline = Instant::now() + REPLAY_MIN_BUDGET;
+
+    if let Err(err) = dispatch_datagram(
+        &flows_arc,
+        operations.as_ref(),
+        &replay_ctx.session,
+        flow_id,
+        &proxy_decision,
+        UdpFlowPath::Proxy,
+        &payload,
+    )
+    .await
+    {
+        crate::flow_log::log_io_error(
+            Some(flow_id),
+            "QUIC Initial超时重放",
+            &target.to_string(),
+            &err,
+            replay_ctx.session.is_stopping(),
+        );
     }
 }
 
@@ -302,9 +382,15 @@ pub(super) fn report_proxy_quic_first_downlink(
     logical: &LogicalUdpFlow,
     operations: &dyn UdpFlowOperations,
 ) {
+    // 热路径先做无锁快判，已关闭或已上报后不再进入 quic_probe 锁。
+    if logical.closed.load(Ordering::Acquire)
+        || logical.proxy_first_downlink_reported.load(Ordering::Acquire)
+    {
+        return;
+    }
     let token = {
         let state = lock(&logical.quic_probe);
-        if state.closed {
+        if logical.closed.load(Ordering::Acquire) {
             return;
         }
         state.proxy_verify_token.clone()
@@ -325,7 +411,7 @@ pub(super) fn maybe_register_quic_low_speed_on_recv(
 ) {
     let ctx = {
         let mut state = lock(&logical.quic_probe);
-        if state.closed
+        if logical.closed.load(Ordering::Acquire)
             || state.low_speed_registered
             || (!state.initial_sent && state.in_flight_initials == 0)
         {

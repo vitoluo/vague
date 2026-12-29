@@ -36,7 +36,6 @@ struct CoordinatorInner {
     sender: mpsc::UnboundedSender<LookupRequest>,
     shutdown: watch::Sender<bool>,
     finished: watch::Sender<bool>,
-    closed: AtomicBool,
     worker: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -77,7 +76,6 @@ impl ProcessLookupCoordinator {
                 sender,
                 shutdown,
                 finished,
-                closed: AtomicBool::new(false),
                 worker: tokio::sync::Mutex::new(Some(worker)),
             }),
         }
@@ -88,7 +86,7 @@ impl ProcessLookupCoordinator {
         &self,
         endpoints: FlowEndpoints,
     ) -> Result<LookupWaiter, LookupCancelled> {
-        if self.inner.closed.load(Ordering::Acquire) {
+        if *self.inner.shutdown.borrow() {
             return Err(LookupCancelled);
         }
         let (response, receiver) = oneshot::channel();
@@ -117,7 +115,6 @@ impl ProcessLookupCoordinator {
 
     /// 拒绝后续请求、取消排队请求，并等待已启动的阻塞批次结束。
     pub async fn shutdown(&self) -> Result<(), JoinError> {
-        self.inner.closed.store(true, Ordering::Release);
         self.inner.shutdown.send_replace(true);
         let mut finished = self.inner.finished.subscribe();
         let worker = self.inner.worker.lock().await.take();
@@ -220,11 +217,11 @@ fn cancel_queued(receiver: &mut mpsc::UnboundedReceiver<LookupRequest>) {
     }
 }
 
-fn process_batch(mut batch: Vec<LookupRequest>, backend: Arc<dyn ProcessLookupBackend>) {
-    let mut active_indices = Vec::with_capacity(batch.len());
+fn process_batch(batch: Vec<LookupRequest>, backend: Arc<dyn ProcessLookupBackend>) {
+    let mut active = Vec::with_capacity(batch.len());
     let mut queries = Vec::with_capacity(batch.len());
 
-    for (index, request) in batch.iter_mut().enumerate() {
+    for mut request in batch {
         if request.cancelled.load(Ordering::Acquire) {
             request.response.take();
             continue;
@@ -235,51 +232,45 @@ fn process_batch(mut batch: Vec<LookupRequest>, backend: Arc<dyn ProcessLookupBa
             }
             FlowProtocol::Udp => SocketQuery::udp(request.endpoints.source),
         };
-        active_indices.push(index);
         queries.push(query);
+        active.push(request);
     }
 
     if queries.is_empty() {
         return;
     }
 
-    let results = match backend.lookup_batch(&queries) {
-        Ok(results) => results,
-        Err(_) => {
-            for &index in &active_indices {
-                if batch[index].cancelled.load(Ordering::Acquire) {
-                    batch[index].response.take();
-                    continue;
-                }
-                finish_unknown(&mut batch[index]);
+    let Ok(results) = backend.lookup_batch(&queries) else {
+        for mut item in active {
+            if item.cancelled.load(Ordering::Acquire) {
+                item.response.take();
+                continue;
             }
-            return;
+            finish_unknown(&mut item);
         }
+        return;
     };
 
-    for (pos, &index) in active_indices.iter().enumerate() {
-        if batch[index].cancelled.load(Ordering::Acquire) {
-            batch[index].response.take();
+    let mut results_iter = results.into_iter();
+    for mut item in active {
+        let result = results_iter.next().flatten();
+        if item.cancelled.load(Ordering::Acquire) {
+            item.response.take();
             continue;
         }
-        match results.get(pos).and_then(|item| item.as_ref()) {
-            Some(identity) if is_trustworthy_name(&identity.name) => {
+        match result {
+            Some(identity) if vague_platform::socket_process::is_valid_name(&identity.name) => {
                 finish_found(
-                    &mut batch[index],
+                    &mut item,
                     ProcessInfo {
-                        name: identity.name.clone(),
-                        path: identity.path.clone(),
+                        name: identity.name,
+                        path: identity.path,
                     },
                 );
             }
-            _ => finish_unknown(&mut batch[index]),
+            _ => finish_unknown(&mut item),
         }
     }
-}
-
-fn is_trustworthy_name(name: &str) -> bool {
-    let name = name.trim();
-    !name.is_empty() && !name.contains('\u{fffd}') && !name.eq_ignore_ascii_case("Unknown")
 }
 
 fn finish_request(request: &mut LookupRequest, result: ProcessLookupResult) {

@@ -21,7 +21,7 @@ fn creates_parent_directories_and_writes_new_file() {
     let dir = temp_dir("create_new");
     let target = dir.join("nested").join("deep").join("config.yaml");
 
-    atomic_write_file(&target, b"hello: world\n").expect("原子写入新文件失败");
+    atomic_write_file(&target, b"hello: world\n", None).expect("原子写入新文件失败");
 
     assert_eq!(fs::read(&target).unwrap(), b"hello: world\n");
     let entries = fs::read_dir(target.parent().unwrap())
@@ -40,7 +40,7 @@ fn creates_relative_parent_directories_and_writes_file() {
     let prev_cwd = std::env::current_dir().expect("读取当前目录失败");
     std::env::set_current_dir(&base).expect("切换测试目录失败");
 
-    let write_res = atomic_write_file(&rel_target, b"payload:\n  - DOMAIN,a.com\n");
+    let write_res = atomic_write_file(&rel_target, b"payload:\n  - DOMAIN,a.com\n", None);
     std::env::set_current_dir(&prev_cwd).expect("恢复工作目录失败");
 
     write_res.expect("相对路径新建父目录原子写入失败");
@@ -57,8 +57,8 @@ fn atomically_replaces_existing_file_without_leaving_temp_files() {
     let dir = temp_dir("replace_existing");
     let target = dir.join("app.yaml");
 
-    atomic_write_file(&target, b"first").expect("首次原子写入失败");
-    atomic_write_file(&target, b"second-content").expect("覆盖原子写入失败");
+    atomic_write_file(&target, b"first", None).expect("首次原子写入失败");
+    atomic_write_file(&target, b"second-content", None).expect("覆盖原子写入失败");
 
     assert_eq!(fs::read(&target).unwrap(), b"second-content");
     let entries = fs::read_dir(&dir)
@@ -76,7 +76,7 @@ fn cleans_up_temp_file_when_rename_target_is_directory() {
     let target_dir = dir.join("occupied");
     fs::create_dir_all(&target_dir).expect("创建占位目录失败");
 
-    let err = atomic_write_file(&target_dir, b"payload").expect_err("目标为目录时必须返回错误");
+    let err = atomic_write_file(&target_dir, b"payload", None).expect_err("目标为目录时必须返回错误");
     assert_ne!(err.kind(), io::ErrorKind::NotFound);
 
     let entries = fs::read_dir(&dir)
@@ -90,7 +90,7 @@ fn cleans_up_temp_file_when_rename_target_is_directory() {
 
 #[test]
 fn rejects_path_without_file_name() {
-    let err = atomic_write_file(Path::new(""), b"data").expect_err("空路径必须返回错误");
+    let err = atomic_write_file(Path::new(""), b"data", None).expect_err("空路径必须返回错误");
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }
 
@@ -99,13 +99,13 @@ fn rejects_path_without_file_name() {
 fn overwrites_readonly_target_and_clears_readonly_flag() {
     let dir = temp_dir("win_readonly");
     let target = dir.join("probe.yaml");
-    atomic_write_file(&target, b"old").expect("初始写入失败");
+    atomic_write_file(&target, b"old", None).expect("初始写入失败");
 
     let mut perms = fs::metadata(&target).unwrap().permissions();
     perms.set_readonly(true);
     fs::set_permissions(&target, perms).expect("设置只读属性失败");
 
-    atomic_write_file(&target, b"new").expect("覆盖只读文件必须成功");
+    atomic_write_file(&target, b"new", None).expect("覆盖只读文件必须成功");
     assert_eq!(fs::read(&target).unwrap(), b"new");
     assert!(!fs::metadata(&target).unwrap().permissions().readonly());
 
@@ -119,7 +119,7 @@ fn writes_0644_mode_and_matches_parent_owner() {
 
     let dir = temp_dir("unix_perms");
     let target = dir.join("nested").join("probe.yaml");
-    atomic_write_file(&target, b"payload: []\n").expect("Unix 原子写入失败");
+    atomic_write_file(&target, b"payload: []\n", None).expect("Unix 原子写入失败");
 
     let parent_meta = fs::metadata(target.parent().unwrap()).unwrap();
     let file_meta = fs::metadata(&target).unwrap();

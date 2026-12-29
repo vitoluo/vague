@@ -13,7 +13,6 @@ use crate::probe::{ProbeDetector, ProbeEvent, ProbeProtocol, ProbeTrigger, TempP
 use crate::routing::{
     FlowProtocol, InboundKind, RouteRequest, RoutingEngine, RoutingMode, RoutingPaths, TunExclusions,
 };
-use crate::tracker::{ConnectionTracker, InboundType};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -51,7 +50,6 @@ fn make_coordinator(
     let temp = Arc::new(TempProbeCoordinator::new(
         Arc::clone(&probe),
         routing.temp_probe_routes(),
-        Arc::new(ConnectionTracker::new()),
         ss_holder,
     ));
     (probe, temp)
@@ -155,10 +153,10 @@ fn inject_probe_rule_tolerates_empty_comments_null_fields_and_omitted_format() {
         assert_eq!(provider, "probe_proxy");
         let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
         assert_eq!(parsed["rules"][0], "RULE-SET,probe_proxy,ProbeProxy");
-        assert_eq!(parsed["rule-providers"]["probe_proxy"]["path"], "../probe.yaml");
+        assert_eq!(parsed["rule-providers"]["probe_proxy"]["path"], "probe.yaml");
     }
 
-    let existing_no_format = "rule-providers:\n  legacy_probe:\n    type: file\n    behavior: classical\n    path: ../probe.yaml\nrules:\n  - MATCH,DIRECT\n";
+    let existing_no_format = "rule-providers:\n  legacy_probe:\n    type: file\n    behavior: classical\n    path: probe.yaml\nrules:\n  - MATCH,DIRECT\n";
     let (yaml, provider) = inject_probe_rule_into_yaml(existing_no_format, "ProbeProxy").unwrap();
     assert_eq!(provider, "legacy_probe");
     let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
@@ -178,8 +176,7 @@ fn prepare_temp_route(
             target: target.clone(),
             protocol: ProbeProtocol::Tcp,
             trigger: ProbeTrigger::TcpConnectFailed,
-            inbound: InboundType::Http,
-            connection_id: None,
+            inbound: InboundKind::Http,
             flow_id: None,
             destination_port: 443,
             source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -197,7 +194,11 @@ async fn persister_injects_first_then_increments_and_preserves_temp_route_on_wri
     fs::write(&paths.rule_yaml, "rules:\n  - MATCH,DIRECT\n").unwrap();
     let routing = RoutingEngine::new(paths.clone(), RoutingMode::Rule, TunExclusions::default(), None);
     let (probe, temp) = make_coordinator(&routing);
-    let persister = Arc::new(ProbeRulePersister::new(routing.clone(), Arc::downgrade(&temp)));
+    let persister = Arc::new(ProbeRulePersister::new(
+        routing.clone(),
+        Arc::clone(&probe),
+        Arc::downgrade(&temp),
+    ));
 
     let t1 = ProbeTarget::Domain("first.example".to_owned());
     prepare_temp_route(&routing, &probe, &temp, &t1);
@@ -237,7 +238,11 @@ async fn persister_injects_first_then_increments_and_preserves_temp_route_on_wri
     fs::create_dir_all(&err_paths.probe_yaml).unwrap();
     let err_routing = RoutingEngine::new(err_paths.clone(), RoutingMode::Rule, TunExclusions::default(), None);
     let (err_probe, err_temp) = make_coordinator(&err_routing);
-    let err_persister = Arc::new(ProbeRulePersister::new(err_routing.clone(), Arc::downgrade(&err_temp)));
+    let err_persister = Arc::new(ProbeRulePersister::new(
+        err_routing.clone(),
+        Arc::clone(&err_probe),
+        Arc::downgrade(&err_temp),
+    ));
     let t_err = ProbeTarget::Domain("keep-temp.example".to_owned());
     prepare_temp_route(&err_routing, &err_probe, &err_temp, &t_err);
     err_persister.enqueue(t_err.clone());
@@ -256,7 +261,15 @@ async fn concurrent_enqueue_and_wait_idle_never_loses_wakeup() {
     fs::write(&paths.rule_yaml, "rules:\n  - MATCH,DIRECT\n").unwrap();
     let routing = RoutingEngine::new(paths.clone(), RoutingMode::Rule, TunExclusions::default(), None);
     routing.temp_probe_routes().set_probe_group(Some("ProbeProxy".to_owned()));
-    let persister = Arc::new(ProbeRulePersister::new(routing, Weak::new()));
+    let probe = Arc::new(ProbeDetector::new_with_config(
+        crate::probe::config::ProbeConfig {
+            enabled: true,
+            probe_proxy: Some("NodeA".to_owned()),
+            subdomain_aggregate_threshold: 0,
+            ..crate::probe::config::ProbeConfig::default()
+        },
+    ));
+    let persister = Arc::new(ProbeRulePersister::new(routing, probe, Weak::new()));
 
     for round in 0..8 {
         for idx in 0..4 {
@@ -268,4 +281,97 @@ async fn concurrent_enqueue_and_wait_idle_never_loses_wakeup() {
     }
     assert_eq!(load_valid_probe_rules(&paths.probe_yaml).len(), 32);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn persist_ip_rules_flag_controls_only_new_ip_entries() {
+    let dir = temp_dir("persist_ip_flag");
+    let paths = RoutingPaths::from_data_dir(&dir);
+    fs::create_dir_all(paths.probe_yaml.parent().unwrap()).unwrap();
+    fs::write(&paths.rule_yaml, "rules:\n  - MATCH,DIRECT\n").unwrap();
+    fs::write(&paths.probe_yaml, "payload:\n  - IP-CIDR,1.1.1.1/32,no-resolve\n").unwrap();
+    fs::write(
+        &paths.probe_config_yaml,
+        "enabled: true\nprobe_proxy: NodeA\npersist_ip_rules: false\n",
+    )
+    .unwrap();
+    let routing = RoutingEngine::new(paths.clone(), RoutingMode::Rule, TunExclusions::default(), None);
+    routing.temp_probe_routes().set_probe_group(Some("ProbeProxy".to_owned()));
+    let probe = Arc::new(ProbeDetector::new_from_paths(
+        &paths.probe_config_yaml,
+        &paths.skip_probe_auto_yaml,
+    ));
+    let persister = Arc::new(ProbeRulePersister::new(routing, Arc::clone(&probe), Weak::new()));
+    let ip2 = ProbeTarget::Ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
+    persister.enqueue(ip2.clone());
+    persister.wait_idle().await;
+    assert_eq!(
+        load_valid_probe_rules(&paths.probe_yaml),
+        vec!["IP-CIDR,1.1.1.1/32,no-resolve".to_owned()]
+    );
+
+    fs::write(
+        &paths.probe_config_yaml,
+        "enabled: true\nprobe_proxy: NodeA\npersist_ip_rules: true\n",
+    )
+    .unwrap();
+    probe.reload_from_path(&paths.probe_config_yaml).unwrap();
+    persister.enqueue(ip2);
+    persister.wait_idle().await;
+    assert_eq!(
+        load_valid_probe_rules(&paths.probe_yaml),
+        vec![
+            "IP-CIDR,1.1.1.1/32,no-resolve".to_owned(),
+            "IP-CIDR,8.8.8.8/32,no-resolve".to_owned(),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aggregates_subdomains_bottom_up_excludes_public_and_hosting_and_sorts_deterministically() {
+    let mut rules = Vec::new();
+    // 5 个 4 级子域先聚合为 3 级 a.example.com（不跨级跳合 example.com）
+    for i in 1..=5 {
+        rules.push(format!("DOMAIN,n{i}.a.example.com"));
+    }
+    // 公共后缀与多租户托管域不得聚合
+    for i in 1..=5 {
+        rules.push(format!("DOMAIN,s{i}.github.io"));
+        rules.push(format!("DOMAIN,c{i}.cloudfront.net"));
+        rules.push(format!("DOMAIN,g{i}.googleapis.com"));
+        rules.push(format!("DOMAIN,u{i}.co.uk"));
+    }
+    rules.push("DOMAIN,z.alpha.com".to_owned());
+    rules.push("DOMAIN-SUFFIX,alpha.com".to_owned());
+    rules.push("IP-CIDR,9.9.9.9/32,no-resolve".to_owned());
+    rules.push("IP-CIDR,1.1.1.1/32,no-resolve".to_owned());
+
+    let out = aggregate_and_sort_rules(rules, 5);
+    assert!(out.contains(&"DOMAIN-SUFFIX,a.example.com".to_owned()));
+    assert!(!out.contains(&"DOMAIN-SUFFIX,example.com".to_owned()));
+    assert!(!out.contains(&"DOMAIN-SUFFIX,github.io".to_owned()));
+    assert!(!out.contains(&"DOMAIN-SUFFIX,cloudfront.net".to_owned()));
+    assert!(!out.contains(&"DOMAIN-SUFFIX,googleapis.com".to_owned()));
+    assert!(!out.contains(&"DOMAIN-SUFFIX,co.uk".to_owned()));
+
+    // 验证排序：DOMAIN-SUFFIX 在同组 DOMAIN 之前，IP 置后字典序
+    let alpha_idx = out.iter().position(|r| r == "DOMAIN-SUFFIX,alpha.com").unwrap();
+    let ip1_idx = out.iter().position(|r| r == "IP-CIDR,1.1.1.1/32,no-resolve").unwrap();
+    let ip9_idx = out.iter().position(|r| r == "IP-CIDR,9.9.9.9/32,no-resolve").unwrap();
+    assert!(alpha_idx < ip1_idx && ip1_idx < ip9_idx);
+
+    // 5 个 3 级 DOMAIN-SUFFIX 继续向上聚合为 2 级 eTLD+1
+    let level3: Vec<String> = (1..=5)
+        .map(|i| format!("DOMAIN-SUFFIX,sub{i}.multi.com"))
+        .collect();
+    let rolled = aggregate_and_sort_rules(level3, 5);
+    assert_eq!(rolled, vec!["DOMAIN-SUFFIX,multi.com".to_owned()]);
+
+    // 阈值 0 禁用聚合
+    let raw: Vec<String> = (1..=5)
+        .map(|i| format!("DOMAIN,h{i}.noagg.com"))
+        .collect();
+    let no_agg = aggregate_and_sort_rules(raw, 0);
+    assert_eq!(no_agg.len(), 5);
 }

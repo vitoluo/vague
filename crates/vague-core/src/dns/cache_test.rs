@@ -38,12 +38,24 @@ fn dns_wire(
 #[test]
 fn response_ttl_uses_all_real_sections_and_caps_the_cache_lifetime() {
     let wire = dns_wire(Some(300), Some(45), Some(12));
-    assert_eq!(response_ttl(&wire), Some(Duration::from_secs(12)));
+    assert_eq!(
+        response_ttl_from_message(&Message::parse_validated(&wire).unwrap()),
+        Some(Duration::from_secs(12))
+    );
 
     let capped = dns_wire(Some(100_000), None, None);
-    assert_eq!(response_ttl(&capped), Some(MAX_TTL));
-    assert_eq!(response_ttl(&dns_wire(Some(0), None, None)), None);
-    assert_eq!(response_ttl(&dns_wire(None, None, None)), None);
+    assert_eq!(
+        response_ttl_from_message(&Message::parse_validated(&capped).unwrap()),
+        Some(MAX_TTL)
+    );
+    assert_eq!(
+        response_ttl_from_message(&Message::parse_validated(&dns_wire(Some(0), None, None)).unwrap()),
+        None
+    );
+    assert_eq!(
+        response_ttl_from_message(&Message::parse_validated(&dns_wire(None, None, None)).unwrap()),
+        None
+    );
 }
 
 #[test]
@@ -78,8 +90,9 @@ fn opt_and_tsig_ttls_do_not_disable_caching_of_real_records() {
         .push_record(Section::Additional, &tsig_owner, Class::ANY, 0, &tsig)
         .unwrap();
 
+    let wire = builder.finish();
     assert_eq!(
-        response_ttl(&builder.finish()),
+        response_ttl_from_message(&Message::parse_validated(&wire).unwrap()),
         Some(Duration::from_secs(73))
     );
 }
@@ -165,8 +178,8 @@ fn cache_removes_expired_entries_before_capacity_eviction() {
         Duration::from_secs(60),
     );
 
-    assert_eq!(cache.entries.lock().unwrap().len(), CAPACITY);
-    assert!(!cache.entries.lock().unwrap().contains(&expired));
+    assert_eq!(cache.state.lock().unwrap().entries.len(), CAPACITY);
+    assert!(!cache.state.lock().unwrap().entries.contains(&expired));
     assert!(
         cache
             .get(

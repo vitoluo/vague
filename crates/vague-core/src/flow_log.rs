@@ -53,8 +53,7 @@ pub(crate) fn is_timeout_io_error(error: &io::Error) -> bool {
 }
 
 /// 判断 I/O 错误是否属于正常关闭或停机取消，无需告警。
-pub(crate) fn is_normal_or_cancelled_io_error(error: &io::Error, cancelled: bool) -> bool {
-    let _ = cancelled;
+pub(crate) fn is_normal_or_cancelled_io_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::UnexpectedEof
@@ -169,11 +168,12 @@ pub(crate) fn log_outbound_error(
 ) {
     let fid = flow_id_label(flow_id);
     match error {
-        OutboundError::Rejected | OutboundError::Dropped => {}
+        OutboundError::Rejected
+        | OutboundError::Dropped
+        | OutboundError::DirectConnect(DirectConnectError::Cancelled(_)) => {}
         OutboundError::UnknownProxyTarget(name) => crate::log::error(format_args!(
             "{context}失败 flow_id={fid} target={target}：缺少代理目标凭据 {name}"
         )),
-        OutboundError::DirectConnect(DirectConnectError::Cancelled(_)) => {}
         OutboundError::DirectConnect(DirectConnectError::ConnectTimeout(err)) => {
             crate::log::warning(format_args!(
                 "{context}超时 flow_id={fid} target={target}：{err}"
@@ -186,7 +186,7 @@ pub(crate) fn log_outbound_error(
                 ));
             }
         }
-        OutboundError::Io(err) => log_io_error(Some(flow_id.or_else(current_flow_id).unwrap_or(0)).filter(|&v| v > 0), context, target, err, cancelled),
+        OutboundError::Io(err) => log_io_error(flow_id, context, target, err, cancelled),
     }
 }
 
@@ -198,7 +198,7 @@ pub(crate) fn log_io_error(
     error: &io::Error,
     cancelled: bool,
 ) {
-    if is_normal_or_cancelled_io_error(error, cancelled) {
+    if is_normal_or_cancelled_io_error(error) {
         return;
     }
     let fid = flow_id_label(flow_id);

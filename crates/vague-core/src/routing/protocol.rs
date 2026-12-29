@@ -28,15 +28,18 @@ pub fn is_quic_initial(payload: &[u8]) -> bool {
 }
 
 fn check_quic_long_packet(payload: &[u8]) -> Option<bool> {
-    if payload.len() < 7 || (payload[0] & 0xC0) != 0xC0 {
+    let &[first, v0, v1, v2, v3, dcid_len, ..] = payload else {
+        return None;
+    };
+    if payload.len() < 7 || (first & 0xC0) != 0xC0 {
         return None;
     }
-    let version = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let version = u32::from_be_bytes([v0, v1, v2, v3]);
     if !is_supported_quic_version(version) {
         return None;
     }
-    let is_initial = classify_long_packet_is_initial(version, (payload[0] & 0x30) >> 4)?;
-    let mut offset = skip_quic_cids(payload)?;
+    let is_initial = classify_long_packet_is_initial(version, (first & 0x30) >> 4)?;
+    let mut offset = skip_quic_cids(payload, usize::from(dcid_len))?;
     if is_initial {
         let (token_len, next_offset) = read_quic_varint(payload, offset)?;
         offset = next_offset
@@ -71,8 +74,7 @@ fn classify_long_packet_is_initial(version: u32, packet_type: u8) -> Option<bool
 }
 
 /// 校验并跳过 DCID 与 SCID，返回后续负载起始偏移。
-fn skip_quic_cids(payload: &[u8]) -> Option<usize> {
-    let dcid_len = usize::from(payload[5]);
+fn skip_quic_cids(payload: &[u8], dcid_len: usize) -> Option<usize> {
     if dcid_len > MAX_QUIC_CID_LEN {
         return None;
     }
@@ -107,30 +109,14 @@ fn read_quic_varint(buf: &[u8], offset: usize) -> Option<(usize, usize)> {
             (u64::from(u16::from_be_bytes([first & 0x3f, b1])), 2)
         }
         2 => {
-            let slice = buf.get(offset..offset + 4)?;
-            (
-                u64::from(u32::from_be_bytes([
-                    slice[0] & 0x3f,
-                    slice[1],
-                    slice[2],
-                    slice[3],
-                ])),
-                4,
-            )
+            let &[b0, b1, b2, b3] = buf.get(offset..).and_then(|s| s.first_chunk::<4>())?;
+            (u64::from(u32::from_be_bytes([b0 & 0x3f, b1, b2, b3])), 4)
         }
         _ => {
-            let slice = buf.get(offset..offset + 8)?;
+            let &[b0, b1, b2, b3, b4, b5, b6, b7] =
+                buf.get(offset..).and_then(|s| s.first_chunk::<8>())?;
             (
-                u64::from_be_bytes([
-                    slice[0] & 0x3f,
-                    slice[1],
-                    slice[2],
-                    slice[3],
-                    slice[4],
-                    slice[5],
-                    slice[6],
-                    slice[7],
-                ]),
+                u64::from_be_bytes([b0 & 0x3f, b1, b2, b3, b4, b5, b6, b7]),
                 8,
             )
         }

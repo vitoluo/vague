@@ -138,5 +138,4 @@ async fn compile_and_reload_fall_back_on_missing_and_reject_invalid_yaml() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[allow(dead_code)]
 fn _keep_unused_imports_used(_: IpAddr, _: PathBuf) {}

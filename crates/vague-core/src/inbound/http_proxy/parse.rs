@@ -44,7 +44,6 @@ impl Scheme {
 
 pub(super) struct ParsedRequest {
     pub(super) scheme: Scheme,
-    pub(super) authority: Authority,
     pub(super) target: OutboundTarget,
     pub(super) is_upgrade: bool,
     pub(super) request_trailer_blocklist: Vec<HeaderName>,
@@ -102,7 +101,6 @@ fn parse_forward_request<B>(request: &mut Request<B>) -> Result<RequestKind, Sta
     let (is_upgrade, request_trailer_blocklist) = rewrite_forward_uri_and_headers(request)?;
     Ok(RequestKind::Forward(ParsedRequest {
         scheme,
-        authority,
         target,
         is_upgrade,
         request_trailer_blocklist,
@@ -118,8 +116,7 @@ fn rewrite_forward_uri_and_headers<B>(
     let path_and_query = parts
         .path_and_query
         .as_ref()
-        .map(PathAndQuery::as_str)
-        .unwrap_or_default();
+        .map_or("", PathAndQuery::as_str);
     if path_and_query.is_empty() {
         parts.path_and_query = Some(PathAndQuery::from_static("/"));
     } else if path_and_query.starts_with('?') {

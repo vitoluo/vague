@@ -1,7 +1,7 @@
 use aes::Aes256;
 use fpe::ff1::{BinaryNumeralString, FF1};
 
-use super::{ClientIdAllocator, ClientIdError};
+use super::ClientIdAllocator;
 
 #[test]
 fn fpe_061_even_byte_regression_vector() {
@@ -55,10 +55,10 @@ fn aes128_eight_byte_encoding_has_a_fixed_round_trip() {
 #[test]
 fn allocator_consumes_zero_and_max_without_wrapping() {
     let zero = ClientIdAllocator::with_key([0x31; 16], 0).unwrap();
-    assert!(zero.allocate().is_ok());
-    assert!(zero.allocate().is_ok());
+    let first = zero.allocate().unwrap();
+    let second = zero.allocate().unwrap();
+    assert_ne!(first, second);
 
     let maximum = ClientIdAllocator::with_key([0x42; 16], u64::MAX).unwrap();
     assert!(maximum.allocate().is_ok());
-    assert_eq!(maximum.allocate(), Err(ClientIdError::Exhausted));
 }

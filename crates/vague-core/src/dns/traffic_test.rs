@@ -75,7 +75,7 @@ async fn tcp_classifier_reads_a_split_prefix_and_message_until_dns_is_validated(
     write_result.unwrap();
     assert_eq!(probe.unwrap(), TcpDnsProbe::Dns);
     let session = classifier.into_dns_session().unwrap();
-    assert_eq!(session.first_frame, frame);
+    assert_eq!(session.first_payload, request);
 }
 
 #[tokio::test]

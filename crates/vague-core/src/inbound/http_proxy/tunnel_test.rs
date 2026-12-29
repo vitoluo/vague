@@ -65,10 +65,8 @@ async fn relay_tunnel_times_out_half_closed_pending_shutdown() {
 }
 
 #[tokio::test]
-async fn session_body_finish_ends_transfer_before_releasing_permit_and_is_idempotent() {
+async fn session_body_finish_releases_permit_and_close_signal_idempotently() {
     let (dir, pipeline, guard) = setup_deferred_http_probe("session_body_order");
-    let conn_id = guard.id();
-    pipeline.probe().begin_transfer(conn_id);
 
     let gate = Arc::new(Semaphore::new(1));
     let permit = Arc::clone(&gate).acquire_owned().await.unwrap();
@@ -78,14 +76,12 @@ async fn session_body_finish_ends_transfer_before_releasing_permit_and_is_idempo
         permit: Some(permit),
         close_signal: Some(close_tx),
         cancellation: None,
-        probe_transfer_end: Some((pipeline.probe_arc(), pipeline.temp_probe_arc(), conn_id)),
     };
 
     body.finish();
     assert!(gate.try_acquire().is_ok());
     assert!(close_rx.await.is_ok());
 
-    pipeline.probe().begin_transfer(conn_id);
     body.finish();
     drop(body);
     drop(guard);

@@ -137,10 +137,10 @@ pub enum OutboundTcpStream {
 
 impl OutboundTcpStream {
     /// 关闭出站 TCP 流；SS 流同步立即注销会话。
-    pub async fn close(self) -> io::Result<()> {
+    pub fn close(self) -> io::Result<()> {
         match self {
             Self::Direct(_) => Ok(()),
-            Self::Ss(connection) => connection.close().await,
+            Self::Ss(connection) => connection.close(),
         }
     }
 }
@@ -252,7 +252,7 @@ impl OutboundUdpSession {
                 .await
                 .map_err(OutboundError::Io),
             Self::Ss(association) => {
-                let ss_target = ss::to_ss_target(target)?;
+                let ss_target = ss::to_ss_target(target);
                 association
                     .send(ss_target, payload)
                     .await
@@ -282,10 +282,10 @@ impl OutboundUdpSession {
     }
 
     /// 关闭 UDP 出站会话。
-    pub async fn close(&self) -> io::Result<()> {
+    pub fn close(&self) -> io::Result<()> {
         match self {
-            Self::Direct(socket) => socket.close().await,
-            Self::Ss(association) => association.close().await,
+            Self::Direct(socket) => socket.close(),
+            Self::Ss(association) => association.close(),
         }
     }
 }

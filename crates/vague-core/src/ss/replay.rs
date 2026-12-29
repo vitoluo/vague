@@ -47,16 +47,27 @@ impl PacketWindow {
         }
 
         let (byte, mask) = Self::position(packet_id);
-        if self.seen[byte] & mask != 0 {
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "(packet_id % 8192) / 8 恒小于 1024"
+        )]
+        let slot = &mut self.seen[byte];
+        if *slot & mask != 0 {
             return false;
         }
-        self.seen[byte] |= mask;
+        *slot |= mask;
         true
     }
 
     fn clear(&mut self, packet_id: u64) {
         let (byte, mask) = Self::position(packet_id);
-        self.seen[byte] &= !mask;
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "(packet_id % 8192) / 8 恒小于 1024"
+        )]
+        {
+            self.seen[byte] &= !mask;
+        }
     }
 
     fn position(packet_id: u64) -> (usize, u8) {

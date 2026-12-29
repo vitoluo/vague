@@ -1,6 +1,6 @@
 use super::*;
 use crate::routing::{RoutingMode, RoutingPaths};
-use crate::tun_flow::{SsProxyConfig, TunSessionId};
+use crate::tun_flow::SsProxyConfig;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::{sync::oneshot, time::timeout};
@@ -95,7 +95,7 @@ fn test_ss(port: u16) -> SsProxyConfig {
 #[test]
 fn stopping_session_rejects_subsequent_tcp_accepts() {
     let (stop, receiver) = watch::channel(false);
-    let session = TunSessionContext::new(TunSessionId::test_id(39), receiver);
+    let session = TunSessionContext::new(receiver);
     assert!(accepts_new_flows(&session));
 
     stop.send_replace(true);
@@ -108,7 +108,7 @@ async fn service_stop_signals_udp_and_aborts_tcp_handlers_without_joining() {
     let (pipeline, dir) = test_pipeline("stop");
     let (stop_sender, stop_receiver) = watch::channel(false);
     let accepting_session =
-        TunSessionContext::new(TunSessionId::test_id(40), stop_receiver.clone());
+        TunSessionContext::new(stop_receiver.clone());
     let mut udp_session = accepting_session.clone();
     let (udp_stopped_sender, udp_stopped_receiver) = oneshot::channel();
     let udp_task = tokio::spawn(async move {
@@ -124,7 +124,6 @@ async fn service_stop_signals_udp_and_aborts_tcp_handlers_without_joining() {
     let ss_before = pipeline.ss_outbound().unwrap();
     stop_flows(
         &stop_sender,
-        &pipeline,
         udp_task,
         false,
         &mut tcp_tasks,

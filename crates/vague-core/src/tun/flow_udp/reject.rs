@@ -12,13 +12,12 @@ use tokio::{sync::mpsc, time::Instant};
 use super::super::build_icmp_port_unreachable;
 use super::{UdpFlowDirection, UdpFlowEvent, UdpFlowObserver, UdpFlowPath, lock};
 use crate::{
-    TunSessionId,
     inbound::tun::TunFlowDecision,
-    outbound::{OutboundTarget, RejectOutbound, UdpRejectResponder},
+    outbound::{RejectOutbound, UdpRejectResponder},
     routing::RouteAction,
 };
 
-const REJECT_LIMITER_CAPACITY: usize = 2048;
+const REJECT_LIMITER_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(2047);
 const ICMP_RATE_WINDOW: Duration = Duration::from_millis(100);
 const ICMP_RATE_MAX_BURST: u8 = 2;
 const REJECT_LOG_WINDOW: Duration = Duration::from_secs(3);
@@ -30,7 +29,7 @@ pub(super) struct IcmpRateLimiter {
 impl IcmpRateLimiter {
     pub(super) fn new() -> Self {
         Self {
-            cache: LruCache::new(NonZeroUsize::new(REJECT_LIMITER_CAPACITY).expect("非零容量")),
+            cache: LruCache::new(REJECT_LIMITER_CAPACITY),
         }
     }
 
@@ -60,7 +59,7 @@ pub(super) struct RejectLogRateLimiter {
 impl RejectLogRateLimiter {
     pub(super) fn new() -> Self {
         Self {
-            cache: LruCache::new(NonZeroUsize::new(REJECT_LIMITER_CAPACITY).expect("非零容量")),
+            cache: LruCache::new(REJECT_LIMITER_CAPACITY),
         }
     }
 
@@ -103,15 +102,8 @@ impl UdpRejectResponder for TunUdpRejectResponder<'_> {
     }
 }
 
-fn format_udp_target(decision: &TunFlowDecision) -> String {
-    match &decision.target {
-        OutboundTarget::Domain { host, port } => format!("{host}:{port}"),
-        OutboundTarget::Ip(addr) => addr.to_string(),
-    }
-}
-
 fn log_udp_reject(
-    packet_session: TunSessionId,
+    flow_id: u64,
     decision: &TunFlowDecision,
     limiter: &Mutex<RejectLogRateLimiter>,
 ) {
@@ -123,9 +115,9 @@ fn log_udp_reject(
     if !allowed {
         return;
     }
-    let target = format_udp_target(decision);
+    let target = crate::flow_log::format_outbound_target(&decision.target);
     crate::flow_log::log_route_hit(
-        packet_session.get(),
+        flow_id,
         "TUN",
         "UDP",
         decision.original.source,
@@ -143,19 +135,23 @@ pub(super) async fn recv_icmp_unreachable(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "UDP 拒绝响应需显式接收限速器、ICMP 注入端、决策与观测上下文"
+)]
 pub(super) fn handle_rejected_udp_packet(
     decision: TunFlowDecision,
     path: UdpFlowPath,
     payload: &[u8],
-    packet_session: TunSessionId,
+    flow_id: u64,
     icmp_inject: Option<&mpsc::Sender<Vec<u8>>>,
     icmp_rate_limiter: &Mutex<IcmpRateLimiter>,
     reject_log_limiter: &Mutex<RejectLogRateLimiter>,
     observer: Option<&dyn UdpFlowObserver>,
+    pools: &vague_rule::FakeIpPools,
 ) {
     // 发往本程序内置 DNS 端点的非 DNS 畸形包仅静默丢弃，不回 ICMP 且不刷拒绝日志。
-    if !super::super::is_tun_dns_endpoint(decision.original.destination) {
+    if !super::super::is_tun_dns_endpoint(decision.original.destination, pools) {
         // 严格使用规范化后的原始地址（Fake-IP 场景锁定原始 Fake-IP），避免回包源地址错配。
         let responder = TunUdpRejectResponder {
             client_src: decision.original.source,
@@ -165,11 +161,11 @@ pub(super) fn handle_rejected_udp_packet(
             rate_limiter: icmp_rate_limiter,
         };
         let _ = RejectOutbound.reject_udp(decision.action(), &responder);
-        log_udp_reject(packet_session, &decision, reject_log_limiter);
+        log_udp_reject(flow_id, &decision, reject_log_limiter);
     }
     if let Some(observer) = observer {
         observer.observe(UdpFlowEvent::Packet {
-            session: packet_session,
+            flow_id,
             decision,
             outbound: None,
             path,
@@ -183,9 +179,10 @@ pub(super) fn classify_udp_path(
     decision: &TunFlowDecision,
     destination: SocketAddr,
     payload: &[u8],
+    pools: &vague_rule::FakeIpPools,
 ) -> UdpFlowPath {
     // 本程序内置 TUN DNS 服务端点最高优先级拦截，优先于 Global 模式、REJECT 与 QUIC 拦截。
-    if super::super::is_tun_dns_endpoint(destination) {
+    if super::super::is_tun_dns_endpoint(destination, pools) {
         return if crate::dns::traffic::is_dns_datagram(payload) {
             UdpFlowPath::Dns
         } else {

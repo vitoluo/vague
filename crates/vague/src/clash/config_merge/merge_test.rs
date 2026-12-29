@@ -2,7 +2,7 @@ use std::fs;
 
 use serde_json::Value;
 
-use crate::app::config::AppConfig;
+use crate::config::app_config::AppConfig;
 use crate::consts::CONFIGS_DIR;
 
 use super::super::test_support::{enabled_entry, setup_root_dirs};

@@ -16,19 +16,22 @@ use vague_platform::socket_process::LocalUdpEndpoints;
 
 use super::udp::{UdpReceiver, UdpSender};
 use crate::{
-    TunSessionContext, TunSessionId,
+    TunSessionContext,
     inbound::tun::{TunFlowDecision, resolve_tun_flow_with_deadline},
     outbound::{OutboundError, OutboundUdpSession},
     pipeline::CorePipeline,
     probe::{ProbeDetector, TempProbeCoordinator},
     routing::process_exclusion::FlowEndpoints,
-    routing::{IpFamily, RouteAction, RoutingMode},
+    routing::{RouteAction, RoutingMode},
     tracker::{CloseCallback, ConnectionGuard, NetworkType},
 };
 
+mod association;
+mod dispatch;
 mod forward;
 mod logical;
 mod quic_probe;
+mod receive;
 mod reject;
 
 pub(crate) const MAX_UDP_FLOWS_PER_SOURCE: usize = 128;
@@ -68,7 +71,7 @@ trait UdpFlowOperations: Send + Sync {
         action: &'a RouteAction,
     ) -> BoxFuture<'a, Result<OutboundUdpSession, OutboundError>>;
 
-    fn direct_interface_index(&self, decision: &TunFlowDecision) -> u32;
+    fn direct_interface_index(&self, decision: &TunFlowDecision, lookup_ip: Option<IpAddr>) -> u32;
 
     fn proxy_endpoint(&self) -> io::Result<SocketAddr>;
 
@@ -77,15 +80,14 @@ trait UdpFlowOperations: Send + Sync {
     fn resolve_fake_ips<'a>(
         &'a self,
         domain: &'a str,
-        ipv4: bool,
         deadline: Instant,
-        session_id: TunSessionId,
+        flow_id: u64,
     ) -> BoxFuture<'a, Vec<IpAddr>>;
 
     fn dns_query_wire<'a>(
         &'a self,
         wire: &'a [u8],
-        session_id: TunSessionId,
+        flow_id: u64,
         real: bool,
     ) -> BoxFuture<'a, io::Result<Vec<u8>>>;
 
@@ -114,6 +116,10 @@ trait UdpFlowOperations: Send + Sync {
     fn temp_probe(&self) -> Option<Arc<TempProbeCoordinator>> {
         None
     }
+
+    fn fake_ip_pools(&self) -> vague_rule::FakeIpPools {
+        vague_rule::FakeIpPools::default()
+    }
 }
 
 struct ProductionUdpFlowOperations {
@@ -140,17 +146,14 @@ impl UdpFlowOperations for ProductionUdpFlowOperations {
         Box::pin(self.pipeline.open_udp(action))
     }
 
-    fn direct_interface_index(&self, decision: &TunFlowDecision) -> u32 {
+    fn direct_interface_index(&self, decision: &TunFlowDecision, lookup_ip: Option<IpAddr>) -> u32 {
         let Some(table) = self.pipeline.active_routes().load() else {
             return 0;
         };
-        let lookup_ip = decision
-            .decision
-            .resolved_ips
-            .first()
-            .copied()
+        let target_ip = lookup_ip
+            .or_else(|| decision.decision.resolved_ips.first().copied())
             .unwrap_or(decision.original.destination.ip());
-        table.select_interface(lookup_ip).unwrap_or(0)
+        table.select_interface(target_ip).unwrap_or(0)
     }
 
     fn proxy_endpoint(&self) -> io::Result<SocketAddr> {
@@ -189,14 +192,12 @@ impl UdpFlowOperations for ProductionUdpFlowOperations {
     fn resolve_fake_ips<'a>(
         &'a self,
         domain: &'a str,
-        ipv4: bool,
         deadline: Instant,
-        session_id: TunSessionId,
+        flow_id: u64,
     ) -> BoxFuture<'a, Vec<IpAddr>> {
-        let family = if ipv4 { IpFamily::V4 } else { IpFamily::V6 };
-        let flow_id = session_id.get();
+        // 不按 Fake-IP 族限制解析，交由 DomainResolver 依据 IPv6 出站能力与出站优先级决定。
         Box::pin(crate::flow_log::scope_flow_id(flow_id, async move {
-            match timeout_at(deadline, self.pipeline.domain_resolver().resolve(domain, Some(family))).await {
+            match timeout_at(deadline, self.pipeline.domain_resolver().resolve(domain, None)).await {
                 Ok(Ok(ips)) => ips,
                 Ok(Err(error)) => {
                     crate::log::error(format_args!(
@@ -217,16 +218,16 @@ impl UdpFlowOperations for ProductionUdpFlowOperations {
     fn dns_query_wire<'a>(
         &'a self,
         wire: &'a [u8],
-        session_id: TunSessionId,
+        flow_id: u64,
         real: bool,
     ) -> BoxFuture<'a, io::Result<Vec<u8>>> {
         Box::pin(async move {
             let response = if real {
-                self.pipeline.dns().query_wire_real_for_session(wire, session_id).await
+                self.pipeline.dns().query_wire_real_for_flow(wire, flow_id).await
             } else {
                 self.pipeline
                     .dns()
-                    .query_wire_for_session_with_routing(wire, session_id, Some(self.pipeline.routing()))
+                    .query_wire_for_flow_with_routing(wire, flow_id, Some(self.pipeline.routing()))
                     .await
             }
             .map_err(io::Error::other)?;
@@ -253,6 +254,10 @@ impl UdpFlowOperations for ProductionUdpFlowOperations {
 
     fn temp_probe(&self) -> Option<Arc<TempProbeCoordinator>> {
         Some(self.pipeline.temp_probe_arc())
+    }
+
+    fn fake_ip_pools(&self) -> vague_rule::FakeIpPools {
+        self.pipeline.fake_ips().pools()
     }
 }
 
@@ -353,11 +358,14 @@ pub enum UdpCloseReason {
 }
 
 /// UDP 流量元数据事件，供诊断或测试观测。
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "UDP 转发事件为短生命周期栈上值且仅在单次分发消费，避免额外堆分配"
+)]
 #[derive(Clone, Debug)]
 pub enum UdpFlowEvent {
     Packet {
-        session: TunSessionId,
+        flow_id: u64,
         decision: TunFlowDecision,
         outbound: Option<UdpOutboundKey>,
         path: UdpFlowPath,
@@ -365,7 +373,7 @@ pub enum UdpFlowEvent {
         bytes: usize,
     },
     Returned {
-        session: TunSessionId,
+        flow_id: u64,
         client: SocketAddr,
         actual_source: SocketAddr,
         visible_source: SocketAddr,
@@ -374,7 +382,7 @@ pub enum UdpFlowEvent {
         bytes: usize,
     },
     Closed {
-        session: TunSessionId,
+        flow_id: u64,
         source: SocketAddr,
         outbound: UdpOutboundKey,
         association: UdpAssociationKind,
@@ -396,7 +404,10 @@ pub trait UdpFlowObserver: Send + Sync {
 }
 
 /// 将 netstack UDP 数据报按统一策略分发至直连、DNS 或多用户 SS 代理双层关联。
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "UDP 入口转发需显式传入设备通道、会话、限制与 ICMP 上下文"
+)]
 pub(super) async fn run_udp_forwarder(
     receiver: UdpReceiver,
     sender: UdpSender,
@@ -425,7 +436,7 @@ pub(super) async fn run_udp_forwarder(
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn timeout_error(message: &'static str) -> io::Error {

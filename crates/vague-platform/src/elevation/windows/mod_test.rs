@@ -64,6 +64,7 @@ fn windows_process_handle_waits_for_the_real_exit_code() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    // SAFETY: 测试打开刚启动的子进程句柄以验证退出码等待逻辑。
     let process = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -74,6 +75,7 @@ fn windows_process_handle_waits_for_the_real_exit_code() {
     assert!(!process.is_null());
 
     assert_eq!(
+        // SAFETY: `process` 非空且由上方 `OpenProcess` 返回，交由 `OwnedHandle` 唯一关闭。
         wait_for_process(unsafe { OwnedHandle::from_raw_handle(process) }),
         Err(ElevationError::TaskFailed(Some(23)))
     );

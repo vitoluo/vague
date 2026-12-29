@@ -86,6 +86,7 @@ pub(super) fn list_local_udp_endpoints() -> io::Result<LocalUdpEndpoints> {
     let name = c"net.inet.udp.pcblist_n";
     let mut buffer = Vec::new();
     for _ in 0..8 {
+        // SAFETY: `name` 为有效的 NUL 结尾 C 字符串，输出缓冲传空仅查询所需字节数。
         if unsafe {
             libc::sysctlbyname(
                 name.as_ptr(),
@@ -104,6 +105,7 @@ pub(super) fn list_local_udp_endpoints() -> io::Result<LocalUdpEndpoints> {
         let alloc_size = size.saturating_add(size / 4).saturating_add(256);
         buffer.resize(alloc_size, 0u8);
         let mut actual_size = alloc_size;
+        // SAFETY: `buffer` 容量等于 `actual_size`，`name` 为有效 NUL 结尾 C 字符串。
         if unsafe {
             libc::sysctlbyname(
                 name.as_ptr(),
@@ -132,13 +134,11 @@ pub(crate) fn parse_macos_udp_pcblist_n(bytes: &[u8]) -> io::Result<LocalUdpEndp
     const XINPGEN_SIZE: usize = 24;
     const XINPCB_N_MIN_LEN: usize = 80;
 
-    if bytes.len() < XINPGEN_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "macOS pcblist_n 数据长度不足",
-        ));
-    }
-    let header_len = u32::from_ne_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let header_len = bytes
+        .first_chunk::<4>()
+        .filter(|_| bytes.len() >= XINPGEN_SIZE)
+        .map(|&header_bytes| u32::from_ne_bytes(header_bytes) as usize)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "macOS pcblist_n 数据长度不足"))?;
     if header_len < XINPGEN_SIZE || header_len > bytes.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -148,26 +148,34 @@ pub(crate) fn parse_macos_udp_pcblist_n(bytes: &[u8]) -> io::Result<LocalUdpEndp
 
     let mut endpoints = Vec::new();
     let mut offset = header_len;
-    while offset.saturating_add(8) <= bytes.len() {
-        let rec_len = u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
-        let kind = u32::from_ne_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+    while let Some(&[b0, b1, b2, b3, k0, k1, k2, k3]) =
+        bytes.get(offset..).and_then(|s| s.first_chunk::<8>())
+    {
+        let rec_len = u32::from_ne_bytes([b0, b1, b2, b3]) as usize;
+        let kind = u32::from_ne_bytes([k0, k1, k2, k3]);
         if rec_len <= XINPGEN_SIZE {
             break;
         }
-        if offset.saturating_add(rec_len) > bytes.len() {
+        let Some(rec_end) = offset.checked_add(rec_len) else {
             break;
-        }
-        if kind == XSO_INPCB_KIND && rec_len >= XINPCB_N_MIN_LEN {
-            let record = &bytes[offset..offset + rec_len];
-            let local_port = u16::from_be_bytes([record[18], record[19]]);
-            let vflag = record[44];
-            let laddr = &record[64..80];
+        };
+        let Some(record) = bytes.get(offset..rec_end) else {
+            break;
+        };
+        if kind == XSO_INPCB_KIND
+            && rec_len >= XINPCB_N_MIN_LEN
+            && let (Some(&[p0, p1]), Some(&vflag), Some(&addr)) = (
+                record.get(18..).and_then(|s| s.first_chunk::<2>()),
+                record.get(44),
+                record.get(64..).and_then(|s| s.first_chunk::<16>()),
+            )
+        {
+            let local_port = u16::from_be_bytes([p0, p1]);
             if (vflag & INP_IPV6) != 0 {
-                let addr: [u8; 16] = laddr.try_into().unwrap();
                 endpoints.push((IpAddr::V6(Ipv6Addr::from(addr)), local_port));
             } else if (vflag & INP_IPV4) != 0 {
-                let addr = Ipv4Addr::new(laddr[12], laddr[13], laddr[14], laddr[15]);
-                endpoints.push((IpAddr::V4(addr), local_port));
+                let ipv4 = Ipv4Addr::new(addr[12], addr[13], addr[14], addr[15]);
+                endpoints.push((IpAddr::V4(ipv4), local_port));
             }
         }
         let step = (rec_len + 7) & !7;
@@ -204,7 +212,9 @@ pub(super) fn lookup_socket_processes(
             if fd_info.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
                 continue;
             }
+            // SAFETY: `SocketFdInfo` 为 `#[repr(C)]` 纯字节 POD 布局，全零初始化有效。
             let mut sock_info: SocketFdInfo = unsafe { std::mem::zeroed() };
+            // SAFETY: `sock_info` 为栈上独占可写缓冲区，传入尺寸精确等于 `size_of::<SocketFdInfo>()`。
             let ret = unsafe {
                 libc::proc_pidfdinfo(
                     pid,
@@ -262,6 +272,7 @@ pub(super) fn lookup_socket_processes(
 
 #[cfg(target_os = "macos")]
 fn list_all_pids() -> io::Result<Vec<libc::pid_t>> {
+    // SAFETY: 缓冲传空指针与长度 0，仅估算活跃 PID 数量。
     let mut estimate = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if estimate < 0 {
         return Err(io::Error::last_os_error());
@@ -279,6 +290,7 @@ fn list_all_pids() -> io::Result<Vec<libc::pid_t>> {
         let Ok(byte_cap_i32) = libc::c_int::try_from(byte_cap) else {
             return Err(io::Error::other("macOS PID 缓冲区大小溢出"));
         };
+        // SAFETY: `pids` 可写容量按字节不小于 `byte_cap_i32`。
         let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), byte_cap_i32) };
         if count < 0 {
             return Err(io::Error::last_os_error());
@@ -296,6 +308,7 @@ fn list_all_pids() -> io::Result<Vec<libc::pid_t>> {
 
 #[cfg(target_os = "macos")]
 fn fill_pid_fds(pid: libc::pid_t, fds_buf: &mut Vec<libc::proc_fdinfo>) -> bool {
+    // SAFETY: 缓冲传空指针与长度 0，仅查询 `PROC_PIDLISTFDS` 所需字节数。
     let required_bytes =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
     if required_bytes <= 0 {
@@ -313,6 +326,7 @@ fn fill_pid_fds(pid: libc::pid_t, fds_buf: &mut Vec<libc::proc_fdinfo>) -> bool 
     let Ok(byte_cap) = libc::c_int::try_from(fds_buf.len().saturating_mul(fd_size)) else {
         return false;
     };
+    // SAFETY: `fds_buf` 可写容量按字节不小于 `byte_cap`。
     let actual_bytes = unsafe {
         libc::proc_pidinfo(
             pid,
@@ -366,10 +380,12 @@ fn extract_endpoints(ini: &InSockInfo) -> Option<(SocketAddr, SocketAddr)> {
 #[cfg(target_os = "macos")]
 fn resolve_process_identity(pid: libc::pid_t) -> Option<ProcessIdentity> {
     let mut path_buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `path_buf` 容量为 `PROC_PIDPATHINFO_MAXSIZE` 字节且可写。
     let len =
         unsafe { libc::proc_pidpath(pid, path_buf.as_mut_ptr().cast(), path_buf.len() as u32) };
     if len > 0
-        && let Ok(full_path) = std::str::from_utf8(&path_buf[..len as usize])
+        && let Some(path_slice) = path_buf.get(..len as usize)
+        && let Ok(full_path) = std::str::from_utf8(path_slice)
         && let Some(name) = extract_file_name(full_path)
     {
         return Some(ProcessIdentity {
@@ -379,7 +395,9 @@ fn resolve_process_identity(pid: libc::pid_t) -> Option<ProcessIdentity> {
         });
     }
 
+    // SAFETY: `libc::proc_bsdinfo` 为纯 C POD 结构体，全零初始化有效。
     let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `bsd` 为栈上独占可写缓冲区，传入尺寸精确等于 `size_of::<libc::proc_bsdinfo>()`。
     let ret = unsafe {
         libc::proc_pidinfo(
             pid,
@@ -406,6 +424,7 @@ fn resolve_process_identity(pid: libc::pid_t) -> Option<ProcessIdentity> {
 
 #[cfg(target_os = "macos")]
 fn read_c_char_array(chars: &[libc::c_char]) -> Option<String> {
+    // SAFETY: `chars` 为存活的 `c_char`（单字节）切片，按等长重解释为 `&[u8]` 只读切片。
     let bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(chars.as_ptr().cast::<u8>(), chars.len()) };
     let cstr = CStr::from_bytes_until_nul(bytes).ok()?;

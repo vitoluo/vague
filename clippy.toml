@@ -1,0 +1,15 @@
+# 单元测试豁免（生产路径仍由 Cargo.toml 严格拦截）
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+
+# 禁止易错调用
+disallowed-methods = [
+    { path = "chrono::Local::now", reason = "项目默认时区为 Asia/Shanghai，请使用 vague_common::log 或显式 FixedOffset(+08:00)", allow-invalid = true },
+    { path = "std::env::set_var", reason = "多线程修改全局环境变量不安全；子进程环境隔离请使用 Command::env" },
+    { path = "std::env::remove_var", reason = "多线程修改全局环境变量不安全；子进程环境隔离请使用 Command::env_remove" },
+    { path = "std::thread::sleep", reason = "生产路径禁止阻塞当前线程（会阻塞 UI 主线程或 Tokio worker），异步等待请用 tokio::time::sleep" },
+]

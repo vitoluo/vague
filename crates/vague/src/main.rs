@@ -1,23 +1,22 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![deny(unsafe_code)]
 
-// 应用 crate 根：声明跨页面服务、页面控制器并导入 Slint 生成类型。
+// 应用 crate 根：声明跨页面服务与 gpui-kit 桌面 UI 模块。
 
-mod app;
 mod clash;
+mod config;
 mod consts;
-mod controller;
 mod desktop;
-
 mod event;
 mod network;
 mod runtime;
+mod service;
+mod single_instance;
+mod ui;
 
 use vague_common::log;
-use vague_helper as helper;
 use vague_platform as platform;
 
-slint::include_modules!();
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    Ok(app::run()?)
+    Ok(ui::run()?)
 }

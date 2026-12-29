@@ -65,6 +65,17 @@ async fn enforces_tun_exclusions_above_modes() {
         .await;
     assert_eq!(lan_tun.source, MatchSource::TunAddressExclusion);
     assert_eq!(lan_tun.rule_payload, "192.168.0.0/16");
+
+    // Fake-IP 域名不传 ip_family_hint 时同样应命中 TUN 地址排除。
+    let lan_tun_no_hint = engine
+        .route(&RouteRequest {
+            domain: Some("lan.fake.test".to_owned()),
+            ip_family_hint: None,
+            ..base_request(InboundKind::Tun)
+        })
+        .await;
+    assert_eq!(lan_tun_no_hint.source, MatchSource::TunAddressExclusion);
+    assert_eq!(lan_tun_no_hint.rule_payload, "192.168.0.0/16");
     let _ = fs::remove_dir_all(&dir);
 }
 

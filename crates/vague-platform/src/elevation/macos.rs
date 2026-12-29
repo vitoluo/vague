@@ -37,14 +37,16 @@ fn classify_result(output: &[u8]) -> Result<(), ElevationError> {
         "cancelled" => Err(ElevationError::UserCancelled),
         "authorization-failed" => Err(ElevationError::AuthorizationFailed),
         "start-failed" => Err(ElevationError::StartFailed),
-        _ => match result.strip_prefix("task-failed:") {
-            Some(code) => match code.parse::<i32>() {
+        other => {
+            let Some(code) = other.strip_prefix("task-failed:") else {
+                return Err(ElevationError::WaitFailed);
+            };
+            match code.parse::<i32>() {
                 Ok(code @ 1..=255) => Err(ElevationError::TaskFailed(Some(code))),
                 Ok(_) => Err(ElevationError::StartFailed),
                 Err(_) => Err(ElevationError::WaitFailed),
-            },
-            None => Err(ElevationError::WaitFailed),
-        },
+            }
+        }
     }
 }
 

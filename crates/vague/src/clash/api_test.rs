@@ -1,7 +1,4 @@
-use super::{
-    ControllerClient, LogLine, MemorySnapshot, NORMAL_REQUEST_TIMEOUT, ProxyEntry,
-    encode_path_segment,
-};
+use super::{LogLine, MemorySnapshot, ProxyEntry, encode_path_segment};
 
 #[test]
 fn api_lease_rejects_old_same_core_configuration_revision() {
@@ -39,22 +36,6 @@ fn api_lease_rejects_old_same_core_configuration_revision() {
 
     super::super::core::publish_runtime_snapshot(None).unwrap();
     crate::event::publish_core_state(false, old.core_generation(), 0);
-}
-
-#[tokio::test]
-async fn private_controller_rejects_empty_config_before_sending() {
-    use super::super::config_merge::SensitiveString;
-    use std::net::SocketAddr;
-
-    let client = ControllerClient::new(
-        SocketAddr::from(([127, 0, 0, 1], 20421)),
-        SensitiveString::new("private-token".into()).unwrap(),
-    );
-    let error = client
-        .put_config_payload(" \n\t", NORMAL_REQUEST_TIMEOUT)
-        .await
-        .unwrap_err();
-    assert!(matches!(error, super::ApiError::EmptyConfigPayload));
 }
 
 #[test]

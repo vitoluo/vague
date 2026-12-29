@@ -4,6 +4,8 @@ pub mod leak_filter;
 pub mod query;
 mod query_log;
 pub mod response;
+#[doc(hidden)]
+pub mod split;
 pub mod system_takeover;
 #[cfg(target_os = "macos")]
 mod system_takeover_macos;

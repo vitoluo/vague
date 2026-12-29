@@ -12,10 +12,12 @@ use crate::routing::{
     geodata::{GeoDataStore, GeoSiteQuery},
     matcher::{
         CompiledExpr, CompiledRule, collect_expr_refs, compile_rule, compute_rule_snapshot_size,
-        rebind_geodata_in_expr, rebind_rulesets_in_expr,
+        rebind_geodata_in_expr,
     },
     parser::{ParsedRuleConfig, parse_rule_yaml},
-    ruleset::{CompiledRuleSet, ParsedRuleSet, load_local_ruleset},
+    ruleset::{
+        CompiledRuleSet, ParsedRuleSet, collect_ruleset_refs, compile_ruleset, load_local_ruleset,
+    },
 };
 
 pub(super) fn load_and_parse_rule_yaml(path: &Path) -> Result<Option<ParsedRuleConfig>> {
@@ -37,11 +39,57 @@ pub(super) fn compile_from_config(
     let rulesets = compile_parsed_rulesets(parsed_rulesets, geodata);
     compile_top_level_routing(
         Arc::new(parsed_config),
-        Arc::new(rule_geosites),
-        Arc::new(rule_geoips),
+        Arc::from(rule_geosites),
+        Arc::from(rule_geoips),
         rulesets,
         geodata,
     )
+}
+
+pub(super) struct PreparedRuleConfig {
+    pub(super) parsed_config: ParsedRuleConfig,
+    pub(super) parsed_rulesets: HashMap<String, ParsedRuleSet>,
+    pub(super) rule_geosites: Vec<GeoSiteQuery>,
+    pub(super) rule_geoips: Vec<String>,
+}
+
+pub(super) fn prepare_rule_config(
+    ruleset_dir: &Path,
+    parsed_config: ParsedRuleConfig,
+) -> PreparedRuleConfig {
+    let parsed_rulesets = load_parsed_rulesets(ruleset_dir, &parsed_config);
+    let (rule_geosites, rule_geoips) = collect_top_level_geodata(&parsed_config);
+    PreparedRuleConfig {
+        parsed_config,
+        parsed_rulesets,
+        rule_geosites,
+        rule_geoips,
+    }
+}
+
+impl PreparedRuleConfig {
+    pub(super) fn extend_geodata_refs(
+        &self,
+        geosites: &mut Vec<GeoSiteQuery>,
+        geoips: &mut Vec<String>,
+    ) {
+        geosites.extend(self.rule_geosites.iter().cloned());
+        geoips.extend(self.rule_geoips.iter().cloned());
+        for ruleset in self.parsed_rulesets.values() {
+            collect_ruleset_refs(ruleset, geosites, geoips);
+        }
+    }
+
+    pub(super) fn compile_with_geodata(self, geodata: &GeoDataStore) -> CompiledRouting {
+        let rulesets = compile_parsed_rulesets(self.parsed_rulesets, geodata);
+        compile_top_level_routing(
+            Arc::new(self.parsed_config),
+            Arc::from(self.rule_geosites),
+            Arc::from(self.rule_geoips),
+            rulesets,
+            geodata,
+        )
+    }
 }
 
 fn load_parsed_rulesets(
@@ -81,7 +129,7 @@ fn ensure_all_geodata(
     let mut all_geosites = rule_geosites.to_vec();
     let mut all_geoips = rule_geoips.to_vec();
     for ruleset in parsed_rulesets.values() {
-        ruleset.collect_refs(&mut all_geosites, &mut all_geoips);
+        collect_ruleset_refs(ruleset, &mut all_geosites, &mut all_geoips);
     }
     geodata.ensure_geosites(&all_geosites);
     geodata.ensure_geoips(&all_geoips);
@@ -93,7 +141,7 @@ fn compile_parsed_rulesets(
 ) -> HashMap<String, Arc<CachedRuleSet>> {
     let mut rulesets = HashMap::with_capacity(parsed_rulesets.len());
     for (name, parsed_set) in parsed_rulesets {
-        let compiled = Arc::new(parsed_set.compile(geodata));
+        let compiled = Arc::new(compile_ruleset(&parsed_set, Some(geodata)));
         let geodata_dependent_parsed = parsed_set.uses_geodata().then(|| Arc::new(parsed_set));
         rulesets.insert(
             name,
@@ -108,8 +156,8 @@ fn compile_parsed_rulesets(
 
 fn compile_top_level_routing(
     parsed_config: Arc<ParsedRuleConfig>,
-    rule_geosites: Arc<Vec<GeoSiteQuery>>,
-    rule_geoips: Arc<Vec<String>>,
+    rule_geosites: Arc<[GeoSiteQuery]>,
+    rule_geoips: Arc<[String]>,
     rulesets: HashMap<String, Arc<CachedRuleSet>>,
     geodata: &GeoDataStore,
 ) -> CompiledRouting {
@@ -183,7 +231,7 @@ pub(super) fn build_batch_ruleset_routing(
     let mut rulesets = current.rulesets.clone();
     rulesets.extend(updated_cached);
     let (compiled_rules, snapshot) = rebind_rules_with(&current.compiled_rules, |expr| {
-        rebind_rulesets_in_expr(expr, updated_compiled)
+        rebind_geodata_in_expr(expr, None, false, false, updated_compiled)
     });
     CompiledRouting {
         parsed_config: Arc::clone(&current.parsed_config),
@@ -199,14 +247,14 @@ pub(super) fn collect_all_geodata_refs(
     current: &CompiledRouting,
     exclude_rulesets: Option<&HashSet<String>>,
 ) -> (Vec<GeoSiteQuery>, Vec<String>) {
-    let mut all_geosites = (*current.rule_geosites).clone();
-    let mut all_geoips = (*current.rule_geoips).clone();
+    let mut all_geosites = current.rule_geosites.to_vec();
+    let mut all_geoips = current.rule_geoips.to_vec();
     for (rs_name, cached) in &current.rulesets {
         if exclude_rulesets.is_some_and(|excluded| excluded.contains(rs_name)) {
             continue;
         }
         if let Some(parsed) = cached.geodata_dependent_parsed.as_ref() {
-            parsed.collect_refs(&mut all_geosites, &mut all_geoips);
+            collect_ruleset_refs(parsed, &mut all_geosites, &mut all_geoips);
         }
     }
     (all_geosites, all_geoips)
@@ -222,7 +270,7 @@ pub(super) fn recompile_geodata_affected(
     let mut updated_rulesets = HashMap::new();
     for (rs_name, cached) in &current.rulesets {
         if let Some(parsed) = cached.geodata_dependent_parsed.as_ref() {
-            let recompiled = Arc::new(parsed.compile(geodata));
+            let recompiled = Arc::new(compile_ruleset(parsed, Some(geodata)));
             updated_rulesets.insert(rs_name.clone(), Arc::clone(&recompiled));
             rulesets.insert(
                 rs_name.clone(),
@@ -238,7 +286,7 @@ pub(super) fn recompile_geodata_affected(
     let (compiled_rules, snapshot) = rebind_rules_with(&current.compiled_rules, |expr| {
         rebind_geodata_in_expr(
             expr,
-            geodata,
+            Some(geodata),
             geosite_changed,
             geoip_changed,
             &updated_rulesets,

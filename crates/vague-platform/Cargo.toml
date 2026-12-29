@@ -12,6 +12,7 @@ desktop = ["dep:arboard", "dep:auto-launch", "dep:dark-light", "dep:display-info
 route_manager.workspace = true
 socket2.workspace = true
 tun-rs.workspace = true
+vague-common.workspace = true
 sysinfo = { workspace = true, optional = true }
 arboard = { workspace = true, optional = true }
 auto-launch = { workspace = true, optional = true }
@@ -23,7 +24,13 @@ webbrowser = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["process"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-util.workspace = true
+netlink-packet-core.workspace = true
+netlink-packet-route.workspace = true
+netlink-sys.workspace = true
 nftables.workspace = true
+rtnetlink.workspace = true
+tokio.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wfp.workspace = true
@@ -36,3 +43,6 @@ libc.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation.workspace = true
 system-configuration.workspace = true
+
+[lints]
+workspace = true

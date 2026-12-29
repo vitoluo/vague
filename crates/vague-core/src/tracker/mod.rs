@@ -4,10 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
+pub use vague_ipc::{
+    ConnectionSnapshot, InboundType, NetworkType, TrackerSnapshot, TrafficSummary,
+};
 
 mod io;
 mod sampler;
@@ -20,21 +22,6 @@ use sampler::{
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RECENTLY_CLOSED: usize = 1000;
-
-/// 连接进入核心的入站来源。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum InboundType {
-    Http,
-    Tun,
-    Internal,
-}
-
-/// 连接传输层协议类型。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum NetworkType {
-    Tcp,
-    Udp,
-}
 
 /// 注册活跃连接时的不可变元数据。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,52 +40,34 @@ pub struct ConnectionMeta {
     pub outbound: String,
 }
 
-/// 单条活跃连接的完整状态快照。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ConnectionSnapshot {
-    pub id: u64,
-    pub inbound_type: InboundType,
-    pub network: NetworkType,
-    pub host: String,
-    pub destination_ip: Option<IpAddr>,
-    pub destination_port: u16,
-    pub source_ip: IpAddr,
-    pub source_port: u16,
-    pub process_name: Option<String>,
-    pub process_path: Option<String>,
-    pub rule_type: String,
-    pub rule_payload: String,
-    pub outbound: String,
-    pub upload_bytes: u64,
-    pub download_bytes: u64,
-    pub upload_rate: u64,
-    pub download_rate: u64,
-    pub start_time: String,
+/// 连接被追踪器强制关闭的原因分类。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CloseReason {
+    /// 用户或生命周期主动关闭，禁止触发代理重放。
+    Manual,
+    /// 规则变更或探测触发的策略关闭。
+    PolicyOrProbe,
 }
 
-/// 全局实时流量速率与累计字节汇总。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TrafficSummary {
-    pub upload_rate: u64,
-    pub download_rate: u64,
-    pub total_upload: u64,
-    pub total_download: u64,
-}
+impl CloseReason {
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Manual),
+            2 => Some(Self::PolicyOrProbe),
+            _ => None,
+        }
+    }
 
-/// 追踪器全局快照（包含流量汇总、活跃连接与本采样间隔内已关闭连接）。
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TrackerSnapshot {
-    pub summary: TrafficSummary,
-    pub connections: Vec<ConnectionSnapshot>,
-    #[serde(default)]
-    pub closed_connections: Vec<ConnectionSnapshot>,
+    pub(super) fn to_u8(self) -> u8 {
+        match self {
+            Self::Manual => 1,
+            Self::PolicyOrProbe => 2,
+        }
+    }
 }
 
 /// 强制关闭底层连接的回调类型。
 pub type CloseCallback = Arc<dyn Fn() + Send + Sync>;
-
-/// 每次采样完成后触发的只读快照回调类型。
-pub type SampleHook = Arc<dyn Fn(&TrackerSnapshot, Instant) + Send + Sync>;
 
 struct ActiveConnection {
     meta: ConnectionMeta,
@@ -110,6 +79,7 @@ struct ActiveConnection {
     last_upload_rate: u64,
     last_download_rate: u64,
     cancel_tx: watch::Sender<bool>,
+    close_reason: Arc<std::sync::atomic::AtomicU8>,
     close_cb: Option<CloseCallback>,
 }
 
@@ -131,20 +101,25 @@ struct TrackerInner {
     snapshot_tx: watch::Sender<TrackerSnapshot>,
     sampler_stop: watch::Sender<bool>,
     sampler_task: Mutex<Option<JoinHandle<()>>>,
-    sample_hook: Mutex<Option<SampleHook>>,
 }
 
-impl Drop for TrackerInner {
-    fn drop(&mut self) {
+impl TrackerInner {
+    fn stop_sampler(&self) {
         self.sampler_stop.send_replace(true);
         if let Some(task) = self
             .sampler_task
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
             task.abort();
         }
+    }
+}
+
+impl Drop for TrackerInner {
+    fn drop(&mut self) {
+        self.stop_sampler();
     }
 }
 
@@ -167,7 +142,6 @@ impl ConnectionTracker {
             snapshot_tx,
             sampler_stop,
             sampler_task: Mutex::new(None),
-            sample_hook: Mutex::new(None),
         });
         spawn_sampler_if_in_runtime(&inner, &mut sampler_stop_rx);
         Self { inner }
@@ -183,6 +157,7 @@ impl ConnectionTracker {
         let upload_bytes = Arc::new(AtomicU64::new(0));
         let download_bytes = Arc::new(AtomicU64::new(0));
         let (cancel_tx, _) = watch::channel(false);
+        let close_reason = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let entry = ActiveConnection {
             meta,
             start_time: format_shanghai_rfc3339(),
@@ -193,12 +168,13 @@ impl ConnectionTracker {
             last_upload_rate: 0,
             last_download_rate: 0,
             cancel_tx: cancel_tx.clone(),
+            close_reason: Arc::clone(&close_reason),
             close_cb,
         };
         self.inner
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active
             .insert(id, entry);
 
@@ -212,6 +188,7 @@ impl ConnectionTracker {
                 total_download: Arc::clone(&self.inner.total_download),
             },
             cancel_tx,
+            close_reason,
         }
     }
 
@@ -222,7 +199,7 @@ impl ConnectionTracker {
                 .inner
                 .state
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = state.active.remove(&id);
             if let Some(ref entry) = entry {
                 finalize_closed_entry(&mut state, id, entry);
@@ -232,7 +209,7 @@ impl ConnectionTracker {
         let Some(entry) = entry else {
             return false;
         };
-        trigger_close(entry);
+        trigger_close(entry, CloseReason::Manual);
         true
     }
 
@@ -243,7 +220,7 @@ impl ConnectionTracker {
                 .inner
                 .state
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut ids: Vec<u64> = state
                 .active
                 .iter()
@@ -261,7 +238,7 @@ impl ConnectionTracker {
         };
         let count = entries.len();
         for entry in entries {
-            trigger_close(entry);
+            trigger_close(entry, CloseReason::PolicyOrProbe);
         }
         count
     }
@@ -273,7 +250,7 @@ impl ConnectionTracker {
                 .inner
                 .state
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut drained: Vec<(u64, ActiveConnection)> = state.active.drain().collect();
             drained.sort_unstable_by_key(|(id, _)| *id);
             for (id, entry) in &drained {
@@ -283,7 +260,7 @@ impl ConnectionTracker {
         };
         let count = entries.len();
         for entry in entries {
-            trigger_close(entry);
+            trigger_close(entry, CloseReason::Manual);
         }
         count
     }
@@ -299,7 +276,7 @@ impl ConnectionTracker {
             .inner
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state
             .active
             .iter()
@@ -315,7 +292,7 @@ impl ConnectionTracker {
             .inner
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut connections: Vec<ConnectionSnapshot> = state
             .active
             .iter()
@@ -348,27 +325,9 @@ impl ConnectionTracker {
         self.inner.snapshot_tx.subscribe()
     }
 
-    /// 设置每次采样完成后的回调钩子（在 `TrackerState` 锁外触发）。
-    pub fn set_sample_hook(&self, hook: SampleHook) {
-        *self
-            .inner
-            .sample_hook
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
-    }
-
     /// 停止后台采样任务。
     pub fn shutdown(&self) {
-        self.inner.sampler_stop.send_replace(true);
-        if let Some(task) = self
-            .inner
-            .sampler_task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            task.abort();
-        }
+        self.inner.stop_sampler();
     }
 }
 
@@ -406,7 +365,7 @@ fn spawn_sampler_if_in_runtime(
     *inner
         .sampler_task
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(task);
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
 }
 
 /// 轻量流量字节计数器，可跨任务或由 `TrackedIo` 共享更新。
@@ -444,6 +403,7 @@ pub struct ConnectionGuard {
     inner: Arc<TrackerInner>,
     counter: TrafficCounter,
     cancel_tx: watch::Sender<bool>,
+    close_reason: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl ConnectionGuard {
@@ -470,6 +430,10 @@ impl ConnectionGuard {
     pub fn is_cancelled(&self) -> bool {
         *self.cancel_tx.borrow()
     }
+
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        CloseReason::from_u8(self.close_reason.load(Ordering::Acquire))
+    }
 }
 
 impl Drop for ConnectionGuard {
@@ -478,7 +442,7 @@ impl Drop for ConnectionGuard {
             .inner
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = state.active.remove(&self.id) {
             finalize_closed_entry(&mut state, self.id, &entry);
         }

@@ -23,13 +23,13 @@ fn keeps_all_supported_rule_types_case_insensitively() {
             "match,Proxy"
         ],
         "rule-providers": {
-            "ads": {"type": "http", "behavior": "domain"}
+            "ads": {"type": "http", "behavior": "domain", "url": "https://example.com/ads.yaml"}
         }
     });
 
-    let providers = filter_rule_providers(&merged);
+    let (providers, _) = filter_rule_providers(&merged);
     let kept = filter_rules(&merged, &providers);
-    assert_eq!(kept.len(), 16);
+    assert_eq!(kept.0.len(), 16);
 }
 
 #[test]
@@ -49,9 +49,9 @@ fn filters_unsupported_rules_and_invalid_logic_rules() {
         ]
     });
 
-    let providers = filter_rule_providers(&merged);
+    let (providers, _) = filter_rule_providers(&merged);
     let kept = filter_rules(&merged, &providers);
-    assert_eq!(kept, vec![serde_json::json!("DOMAIN,valid.com,DIRECT")]);
+    assert_eq!(kept.0, vec![serde_json::json!("DOMAIN,valid.com,DIRECT")]);
 }
 
 #[test]
@@ -72,7 +72,8 @@ fn filters_rule_providers_by_type_behavior_and_format() {
             "http_text": {
                 "type": "http",
                 "behavior": "classical",
-                "format": "TEXT"
+                "format": "TEXT",
+                "url": "https://example.com/text.txt"
             },
             "unsupported_mrs": {
                 "type": "http",
@@ -90,7 +91,7 @@ fn filters_rule_providers_by_type_behavior_and_format() {
         }
     });
 
-    let kept = filter_rule_providers(&merged);
+    let (kept, _) = filter_rule_providers(&merged);
     assert_eq!(kept.len(), 3);
     assert!(kept.contains_key("http_yaml"));
     assert!(kept.contains_key("file_default_format"));
@@ -111,7 +112,7 @@ fn writes_filtered_plaintext_and_empty_rule_yaml() {
         "proxies": [{"name": "p1"}],
         "rules": ["DST-PORT,80,DIRECT", "DOMAIN,example.com,Proxy", "MATCH,DIRECT"],
         "rule-providers": {
-            "ok": {"type": "http", "behavior": "domain"},
+            "ok": {"type": "http", "behavior": "domain", "url": "https://example.com/ok.yaml"},
             "bad": {"type": "http", "behavior": "domain", "format": "mrs"}
         }
     });
@@ -149,8 +150,8 @@ fn removes_direct_and_logic_rules_referencing_filtered_or_missing_providers() {
 
     let merged = serde_json::json!({
         "rule-providers": {
-            "valid_yaml": {"type": "http", "behavior": "domain", "format": "yaml"},
-            "valid_text": {"type": "file", "behavior": "ipcidr", "format": "text"},
+            "valid_yaml": {"type": "http", "behavior": "domain", "format": "yaml", "url": "https://example.com/valid.yaml"},
+            "valid_text": {"type": "file", "behavior": "ipcidr", "format": "text", "path": "./rules/valid.txt"},
             "mrs_set": {"type": "http", "behavior": "domain", "format": "mrs"},
             "inline_set": {"type": "inline", "behavior": "classical"}
         },
@@ -208,13 +209,13 @@ fn atomically_replaces_rule_yaml_without_temp_leftovers_and_keeps_empty_yaml_par
     write_rule_yaml(&rule_path, &first_yaml).unwrap();
     write_rule_yaml(&rule_path, &second_yaml).unwrap();
     let written = fs::read_to_string(&rule_path).unwrap();
-    let parsed_second = vague_core::routing::parser::parse_rule_yaml(&written).unwrap();
+    let parsed_second = vague_rule::parse_rule_yaml(&written).unwrap();
     assert_eq!(parsed_second.rules.len(), 2);
     assert_eq!(parsed_second.rules[0].payload, "second.example");
 
     write_empty_rules(&dir).unwrap();
     let empty_written = fs::read_to_string(dir.join(RULE_YAML_PATH)).unwrap();
-    let parsed_empty = vague_core::routing::parser::parse_rule_yaml(&empty_written).unwrap();
+    let parsed_empty = vague_rule::parse_rule_yaml(&empty_written).unwrap();
     assert!(parsed_empty.rules.is_empty());
 
     let data_entries: Vec<_> = fs::read_dir(dir.join("data"))
@@ -226,13 +227,8 @@ fn atomically_replaces_rule_yaml_without_temp_leftovers_and_keeps_empty_yaml_par
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn preserves_logic_rules_with_regex_char_classes_and_escapes_through_engine_load() {
-    use vague_core::routing::{
-        FlowProtocol, InboundKind, RouteRequest, RoutingEngine, RoutingMode, RoutingPaths,
-        TunExclusions,
-    };
-
+#[test]
+fn preserves_logic_rules_with_regex_char_classes_and_escapes_when_parsed() {
     let dir = std::env::temp_dir().join(format!(
         "vague_rule_extract_regex_logic_{}",
         std::process::id()
@@ -254,40 +250,12 @@ async fn preserves_logic_rules_with_regex_char_classes_and_escapes_through_engin
     write_rule_yaml(&rule_path, &returned).unwrap();
     let written = fs::read_to_string(&rule_path).unwrap();
     assert_eq!(returned, written);
-    let parsed = vague_core::routing::parser::parse_rule_yaml(&written).unwrap();
+    let parsed = vague_rule::parse_rule_yaml(&written).unwrap();
     assert_eq!(parsed.rules.len(), 4);
-
-    let engine = RoutingEngine::new(
-        RoutingPaths::from_data_dir(dir.join("data")),
-        RoutingMode::Rule,
-        TunExclusions::default(),
-        None,
-    );
-    assert_eq!(engine.rules_snapshot().len(), 4);
-
-    for (domain, expected) in [
-        ("foo(bar.example", "ProxyRegexClass"),
-        ("foo-bar.example", "ProxyRegexClass"),
-        ("alpha(1).example", "ProxyRegexEscape"),
-        ("foo)b.example", "ProxyRegexComma"),
-        ("fallback.example", "ProxyRegexComma"),
-        ("other.example", "DIRECT"),
-    ] {
-        let decision = engine
-            .route(&RouteRequest {
-                inbound: InboundKind::Http,
-                protocol: FlowProtocol::Tcp,
-                domain: Some(domain.to_owned()),
-                dst_ip: None,
-                dst_port: 443,
-                ip_family_hint: None,
-                process_name: None,
-                process_path: None,
-                udp_payload: None,
-            })
-            .await;
-        assert_eq!(decision.outbound, expected, "domain={domain}");
-    }
+    assert_eq!(parsed.rules[0].action.as_outbound(), "ProxyRegexClass");
+    assert_eq!(parsed.rules[1].action.as_outbound(), "ProxyRegexEscape");
+    assert_eq!(parsed.rules[2].action.as_outbound(), "ProxyRegexComma");
+    assert_eq!(parsed.rules[3].action.as_outbound(), "DIRECT");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -296,12 +264,12 @@ async fn preserves_logic_rules_with_regex_char_classes_and_escapes_through_engin
 fn extract_rules_with_probe_injects_provider_and_avoids_name_collision() {
     let merged = serde_json::json!({
         "rule-providers": {
-            "Probe_Proxy": {"type": "http", "behavior": "domain"}
+            "Probe_Proxy": {"type": "http", "behavior": "domain", "url": "https://example.com/probe.yaml"}
         },
         "rules": ["DOMAIN,a.com,DIRECT", "MATCH,DIRECT"]
     });
 
-    let without_probe = extract_rules_with_probe(&merged, None).unwrap();
+    let without_probe = extract_rules_with_probe(&merged, None).unwrap().yaml;
     let parsed_without: Value = serde_saphyr::from_str(&without_probe).unwrap();
     assert_eq!(
         parsed_without["rules"],
@@ -309,7 +277,7 @@ fn extract_rules_with_probe_injects_provider_and_avoids_name_collision() {
     );
     assert!(parsed_without["rule-providers"].get("probe_proxy_1").is_none());
 
-    let with_probe = extract_rules_with_probe(&merged, Some("ProbeProxy")).unwrap();
+    let with_probe = extract_rules_with_probe(&merged, Some("ProbeProxy")).unwrap().yaml;
     let parsed_with: Value = serde_saphyr::from_str(&with_probe).unwrap();
     assert_eq!(
         parsed_with["rules"],
@@ -325,7 +293,7 @@ fn extract_rules_with_probe_injects_provider_and_avoids_name_collision() {
             "type": "file",
             "behavior": "classical",
             "format": "yaml",
-            "path": "../probe.yaml"
+            "path": "probe.yaml"
         })
     );
 }

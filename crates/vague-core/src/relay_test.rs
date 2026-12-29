@@ -184,3 +184,108 @@ async fn upstream_eof_with_pending_shutdown_times_out_at_5s() {
     tokio::task::yield_now().await;
     relay_task.await.unwrap().unwrap();
 }
+
+struct FaultStream {
+    data: Option<Vec<u8>>,
+    read_err: Option<io::ErrorKind>,
+    write_zero: bool,
+    write_err: Option<io::ErrorKind>,
+    shutdown_err: Option<io::ErrorKind>,
+}
+
+impl FaultStream {
+    fn pending() -> Self {
+        Self {
+            data: None,
+            read_err: None,
+            write_zero: false,
+            write_err: None,
+            shutdown_err: None,
+        }
+    }
+}
+
+impl AsyncRead for FaultStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(kind) = this.read_err.take() {
+            return Poll::Ready(Err(io::Error::new(kind, "read boom")));
+        }
+        if let Some(data) = this.data.take() {
+            buf.put_slice(&data);
+            return Poll::Ready(Ok(()));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for FaultStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.write_zero {
+            return Poll::Ready(Ok(0));
+        }
+        if let Some(kind) = this.write_err.take() {
+            return Poll::Ready(Err(io::Error::new(kind, "write boom")));
+        }
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(kind) = self.get_mut().shutdown_err.take() {
+            return Poll::Ready(Err(io::Error::new(kind, "shutdown boom")));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn relay_errors_include_direction_and_stage() {
+    let mut c = FaultStream { read_err: Some(io::ErrorKind::ConnectionReset), ..FaultStream::pending() };
+    let mut u = FaultStream::pending();
+    let err = relay_bidirectional(&mut c, &mut u).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    assert!(err.to_string().contains("client->upstream read:"));
+
+    let mut c = FaultStream::pending();
+    let mut u = FaultStream { read_err: Some(io::ErrorKind::BrokenPipe), ..FaultStream::pending() };
+    let err = relay_bidirectional(&mut c, &mut u).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert!(err.to_string().contains("upstream->client read:"));
+
+    let mut c = FaultStream { data: Some(b"hi".to_vec()), ..FaultStream::pending() };
+    let mut u = FaultStream { write_zero: true, ..FaultStream::pending() };
+    let err = relay_bidirectional(&mut c, &mut u).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    assert!(err.to_string().contains("client->upstream write:"));
+
+    let mut c = FaultStream { write_err: Some(io::ErrorKind::BrokenPipe), ..FaultStream::pending() };
+    let mut u = FaultStream { data: Some(b"hi".to_vec()), ..FaultStream::pending() };
+    let err = relay_bidirectional(&mut c, &mut u).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert!(err.to_string().contains("upstream->client write:"));
+
+    let mut c = FaultStream::pending();
+    let mut u = FaultStream { shutdown_err: Some(io::ErrorKind::BrokenPipe), ..FaultStream::pending() };
+    let err = relay_bidirectional(&mut c, &mut u).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert!(err.to_string().contains("client->upstream shutdown:"));
+
+    let mut c = FaultStream { shutdown_err: Some(io::ErrorKind::ConnectionAborted), ..FaultStream::pending() };
+    let mut u = FaultStream::pending();
+    let err = relay_bidirectional(&mut c, &mut u).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    assert!(err.to_string().contains("upstream->client shutdown:"));
+}

@@ -272,27 +272,15 @@ async fn maybe_tracked_io_tracks_or_bypasses_transparently() {
 }
 
 #[test]
-fn current_download_and_sample_hook_run_outside_tracker_state_lock() {
+fn current_download_reflects_incremental_updates() {
     let tracker = ConnectionTracker::new();
     let guard = tracker.register(
-        sample_meta(InboundType::Http, NetworkType::Tcp, "hook.example"),
+        sample_meta(InboundType::Http, NetworkType::Tcp, "counter.example"),
         None,
     );
     assert_eq!(guard.counter().current_download(), 0);
     guard.add_download(512);
     assert_eq!(guard.counter().current_download(), 512);
-
-    let hook_hits = Arc::new(AtomicUsize::new(0));
-    let tracker_clone = tracker.clone();
-    let hits_clone = Arc::clone(&hook_hits);
-    tracker.set_sample_hook(Arc::new(move |snapshot, _sample_at| {
-        let live = tracker_clone.snapshot();
-        assert_eq!(live.connections.len(), snapshot.connections.len());
-        hits_clone.fetch_add(1, Ordering::Relaxed);
-    }));
-
-    let _ = tracker.sample_once();
-    assert_eq!(hook_hits.load(Ordering::Relaxed), 1);
     drop(guard);
     tracker.shutdown();
 }

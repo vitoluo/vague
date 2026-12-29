@@ -52,12 +52,8 @@ pub fn is_elevated() -> bool {
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        // libc::geteuid 仅读取当前进程的有效用户 ID。
+        // SAFETY: `libc::geteuid` 为无参只读系统调用，仅返回当前进程有效用户 ID。
         unsafe { libc::geteuid() == 0 }
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        false
     }
 }
 
@@ -74,11 +70,6 @@ pub fn run_elevated(executable: &Path, arguments: &[OsString]) -> Result<(), Ele
     #[cfg(target_os = "linux")]
     {
         linux::run_elevated(executable, arguments, None)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (executable, arguments);
-        Err(ElevationError::PlatformLauncherUnavailable)
     }
 }
 

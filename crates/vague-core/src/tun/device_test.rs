@@ -3,28 +3,24 @@ use crate::tun::cancelled_error;
 use std::io;
 
 #[test]
-fn read_progress_handles_retry_packet_eof_oversize_and_fatal_errors() {
+fn read_progress_handles_retry_packet_eof_and_fatal_errors() {
     assert!(
-        packet_read_progress(Err(io::ErrorKind::WouldBlock.into()), 8)
+        packet_read_progress(Err(io::ErrorKind::WouldBlock.into()))
             .unwrap()
             .is_none()
     );
     assert!(
-        packet_read_progress(Err(io::ErrorKind::Interrupted.into()), 8)
+        packet_read_progress(Err(io::ErrorKind::Interrupted.into()))
             .unwrap()
             .is_none()
     );
-    assert_eq!(packet_read_progress(Ok(8), 8).unwrap(), Some(8));
+    assert_eq!(packet_read_progress(Ok(8)).unwrap(), Some(8));
     assert_eq!(
-        packet_read_progress(Ok(0), 8).unwrap_err().kind(),
+        packet_read_progress(Ok(0)).unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
     assert_eq!(
-        packet_read_progress(Ok(9), 8).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
-    assert_eq!(
-        packet_read_progress(Err(io::ErrorKind::NotConnected.into()), 8)
+        packet_read_progress(Err(io::ErrorKind::NotConnected.into()))
             .unwrap_err()
             .kind(),
         io::ErrorKind::NotConnected

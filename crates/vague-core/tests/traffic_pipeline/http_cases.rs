@@ -155,7 +155,7 @@ async fn internal_inbound_and_tracker_per_second_summary_capture_short_lived_tra
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).await.unwrap();
     assert_eq!(reply, b"ss-tcp:GroupA:group-a.example.test:443:internal-payload");
-    stream.close_now().await.unwrap();
+    stream.close_now().unwrap();
 
     let sampled = pipeline.tracker().sample_once();
     assert!(sampled.connections.is_empty());

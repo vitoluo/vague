@@ -19,6 +19,8 @@ fn tun_config_validates_mtu_bounds() {
             TunConfig {
                 device: "tun-test",
                 mtu: invalid_mtu,
+                fake_ip_pools: FakeIpPools::default(),
+                ipv6_stack_available: true,
             }
             .validate()
             .unwrap_err()
@@ -31,6 +33,8 @@ fn tun_config_validates_mtu_bounds() {
             TunConfig {
                 device: "tun-test",
                 mtu: u32::from(valid_mtu),
+                fake_ip_pools: FakeIpPools::default(),
+                ipv6_stack_available: true,
             }
             .validate()
             .unwrap()

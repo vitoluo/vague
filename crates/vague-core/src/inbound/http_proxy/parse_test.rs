@@ -4,7 +4,7 @@ use bytes::Bytes;
 use http::{Method, Request, StatusCode, header::{self, HeaderName, HeaderValue}};
 use http_body_util::Empty;
 
-use super::super::pool::server_name;
+use super::super::origin::server_name;
 use super::super::test_support::incoming_request;
 use super::*;
 
@@ -33,8 +33,8 @@ fn parses_forward_http_https_and_normalizes_uri_and_ipv6_target() {
     let RequestKind::Forward(parsed_v6) = parse_request(&mut ipv6_req).unwrap() else {
         panic!("IPv6 HTTPS请求被误分类为CONNECT");
     };
-    assert_eq!(canonical_host(parsed_v6.authority.host()), "2001:db8::1");
-    assert!(matches!(server_name(parsed_v6.authority.host()).unwrap(), rustls::pki_types::ServerName::IpAddress(_)));
+    assert_eq!(canonical_host("[2001:0db8:0:0:0:0:0:1]"), "2001:db8::1");
+    assert!(matches!(server_name(&parsed_v6.target).unwrap(), rustls::pki_types::ServerName::IpAddress(_)));
 }
 
 #[test]

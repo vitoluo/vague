@@ -1,7 +1,7 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 
-use crate::app::config;
+use crate::config::app_config as config;
 use crate::consts::CLASH_DIR;
 
 use super::super::config_merge;
@@ -55,7 +55,7 @@ fn generate_listener_name() -> String {
     let mut name = String::with_capacity(32);
     for byte in bytes {
         use std::fmt::Write as _;
-        write!(&mut name, "{byte:02x}").expect("写入固定长度监听器名称失败");
+        let _ = write!(&mut name, "{byte:02x}");
     }
     name
 }
@@ -100,12 +100,23 @@ fn find_free_port(excluded: &[u16], require_udp: bool) -> Result<PortReservation
     ))
 }
 
-pub(super) fn allocate_core_ports() -> Result<CorePorts, CoreError> {
+/// 核心端口分配租约，在 `spawn_core_process` 前释放以缩小 TOCTOU 抢占窗口。
+pub(super) struct CorePortReservations {
+    pub(super) ports: CorePorts,
+    _controller: PortReservation,
+    _inbound: PortReservation,
+}
+
+pub(super) fn allocate_core_ports() -> Result<CorePortReservations, CoreError> {
     let controller = find_free_port(&[], false)?;
     let inbound = find_free_port(&[controller.port], true)?;
-    Ok(CorePorts {
-        controller: controller.port,
-        inbound: inbound.port,
+    Ok(CorePortReservations {
+        ports: CorePorts {
+            controller: controller.port,
+            inbound: inbound.port,
+        },
+        _controller: controller,
+        _inbound: inbound,
     })
 }
 

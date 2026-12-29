@@ -10,7 +10,6 @@ use anyhow::{Context, bail};
 use dnsbox::{Class as WireClass, Flags, MessageBuilder, NameBuf, Rtype, Section, rdata::A};
 
 use super::tests::resolver_with_backend;
-use super::*;
 use crate::dns::FakeIpManager;
 
 static DNS_LOG_TEST_MUTEX: Mutex<()> = Mutex::new(());
@@ -26,7 +25,7 @@ impl Drop for HookResetGuard {
 fn with_dns_log_capture(run: impl Future<Output = Vec<(String, String)>>) -> Vec<(String, String)> {
     let _guard = DNS_LOG_TEST_MUTEX
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _reset = HookResetGuard;
     let logs = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&logs);
@@ -69,29 +68,32 @@ fn query_wire_with_logs_ok_timeout_and_err_with_flow_id() {
                     60,
                     &A::new(Ipv4Addr::new(192, 0, 2, 10)),
                 )?;
-                Ok(builder.finish())
+                Ok((crate::dns::upstream::FIXED_DNS, builder.finish()))
             })
         });
-        let session = TunSessionId(9001);
         ok_resolver
-            .query_wire_for_session(&a_request(1, "ok.example."), session)
+            .query_wire_for_flow(&a_request(1, "ok.example."), 9001)
             .await
             .unwrap();
 
         let timeout_resolver = resolver_with_backend(Arc::clone(&fake_ips), |_, _| {
             Box::pin(async move {
-                Err::<Vec<u8>, _>(io::Error::new(io::ErrorKind::TimedOut, "mock timeout")).context("DNS查询超时")
+                Err::<(std::net::SocketAddr, Vec<u8>), _>(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "mock timeout",
+                ))
+                .context("DNS查询超时")
             })
         });
         let _ = timeout_resolver
-            .query_wire_for_session(&a_request(2, "timeout.example."), TunSessionId(9002))
+            .query_wire_for_flow(&a_request(2, "timeout.example."), 9002)
             .await;
 
         let err_resolver = resolver_with_backend(fake_ips, |_, _| {
             Box::pin(async move { bail!("mock upstream failure") })
         });
         let _ = err_resolver
-            .query_wire_for_session(&a_request(3, "err.example."), TunSessionId(9003))
+            .query_wire_for_flow(&a_request(3, "err.example."), 9003)
             .await;
 
         Vec::new()
@@ -134,29 +136,33 @@ fn query_mode_with_logs_ok_timeout_and_err_with_scoped_flow_id() {
                     60,
                     &A::new(Ipv4Addr::new(192, 0, 2, 11)),
                 )?;
-                Ok(builder.finish())
+                Ok((crate::dns::upstream::FIXED_DNS, builder.finish()))
             })
         });
         ok_resolver
-            .query_real_for_session("mode-ok.example", 1, TunSessionId(9101))
+            .query_real_for_flow("mode-ok.example", 1, 9101)
             .await
             .unwrap();
 
         let timeout_resolver = resolver_with_backend(Arc::clone(&fake_ips), |_, _| {
             Box::pin(async move {
-                let res = tokio::time::timeout(Duration::from_nanos(1), std::future::pending::<Vec<u8>>()).await;
+                let res = tokio::time::timeout(
+                    Duration::from_nanos(1),
+                    std::future::pending::<(std::net::SocketAddr, Vec<u8>)>(),
+                )
+                .await;
                 Ok(res?)
             })
         });
         let _ = timeout_resolver
-            .query_real_for_session("mode-timeout.example", 1, TunSessionId(9102))
+            .query_real_for_flow("mode-timeout.example", 1, 9102)
             .await;
 
         let err_resolver = resolver_with_backend(fake_ips, |_, _| {
             Box::pin(async move { bail!("mode upstream failure") })
         });
         let _ = err_resolver
-            .query_real_for_session("mode-err.example", 1, TunSessionId(9103))
+            .query_real_for_flow("mode-err.example", 1, 9103)
             .await;
 
         Vec::new()

@@ -12,15 +12,8 @@ pub(crate) struct InjectedProbeGroup {
     pub members: Vec<String>,
 }
 
-fn is_reserved_or_global(name: &str) -> bool {
-    matches!(
-        name.to_ascii_uppercase().as_str(),
-        "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS" | "GLOBAL"
-    )
-}
-
 fn collect_existing_names(merged: &Value) -> HashSet<String> {
-    let mut existing: HashSet<String> = ["DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE", "PASS", "GLOBAL"]
+    let mut existing: HashSet<String> = super::config_merge::RESERVED_POLICY_NAMES
         .into_iter()
         .map(str::to_ascii_lowercase)
         .collect();
@@ -49,7 +42,7 @@ fn collect_probe_members(merged: &Value) -> Vec<String> {
                     continue;
                 };
                 let trimmed = name.trim();
-                if trimmed.is_empty() || is_reserved_or_global(trimmed) {
+                if trimmed.is_empty() || super::config_merge::is_reserved_policy_name(trimmed) {
                     continue;
                 }
                 if seen.insert(trimmed.to_owned()) {

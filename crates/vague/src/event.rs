@@ -29,6 +29,10 @@ impl CoreState {
         *core_state_sender().borrow() == self
             && (!self.running || crate::clash::core::is_revision_current(self.revision()))
     }
+
+    pub(crate) fn accepts_revision(self, event_revision: CoreRevision) -> bool {
+        self.running && self.revision() == event_revision && self.is_current()
+    }
 }
 
 fn outbound_mode_sender() -> &'static watch::Sender<(CoreState, String)> {

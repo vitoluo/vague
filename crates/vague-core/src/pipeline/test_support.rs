@@ -1,12 +1,9 @@
 use std::collections::HashMap;
-use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::anyhow;
 use shadowsocks::{
     config::{ServerConfig, ServerType, ServerUser, ServerUserManager},
     context::Context as SsContext,
@@ -19,45 +16,13 @@ use tokio::task::JoinHandle;
 use vague_platform::socket_process::{ProcessIdentity, SocketQuery};
 
 use super::CorePipeline;
-use crate::dns::{DnsResolver, FakeIpManager};
 use crate::routing::process_lookup::{ProcessLookupBackend, ProcessLookupCoordinator};
-use crate::routing::{
-    ActiveRouteTable, DomainResolver, IpFamily, MatchSource, ResolveFuture, RouteAction,
-    RouteDecision, RoutingEngine, RoutingMode, RoutingPaths, TrackPolicy, TunExclusions,
-};
+use crate::routing::{DomainResolver, MatchSource, RouteAction, RouteDecision, RoutingMode, TrackPolicy};
+pub(crate) use crate::test_fixtures::{FailingDomainResolver, StubDomainResolver};
 use crate::tracker::{ConnectionGuard, ConnectionMeta, ConnectionTracker, InboundType, NetworkType};
 
 pub fn temp_data_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "vague_pipeline_test_{tag}_{}_{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("ruleset")).unwrap();
-    fs::create_dir_all(dir.join("runtime")).unwrap();
-    dir
-}
-
-pub struct StubDomainResolver(pub IpAddr);
-
-impl DomainResolver for StubDomainResolver {
-    fn resolve(&self, _domain: &str, _family_hint: Option<IpFamily>) -> ResolveFuture {
-        let ip = self.0;
-        Box::pin(async move { Ok(vec![ip]) })
-    }
-}
-
-pub struct FailingDomainResolver;
-
-impl DomainResolver for FailingDomainResolver {
-    fn resolve(&self, domain: &str, _family_hint: Option<IpFamily>) -> ResolveFuture {
-        let domain = domain.to_owned();
-        Box::pin(async move { Err(anyhow!("测试解析失败：{domain}")) })
-    }
+    crate::test_fixtures::temp_data_dir("vague_pipeline_test", tag)
 }
 
 pub struct MockProcessBackend {
@@ -78,30 +43,12 @@ pub fn build_test_pipeline(
     domain_resolver: Arc<dyn DomainResolver>,
     coordinator: ProcessLookupCoordinator,
 ) -> (CorePipeline, Arc<ConnectionTracker>) {
-    let paths = RoutingPaths::from_data_dir(dir);
-    let active_routes = ActiveRouteTable::new();
-    let fake_ips = Arc::new(FakeIpManager::default());
-    let dns = Arc::new(DnsResolver::with_active_routes(
-        Arc::clone(&fake_ips),
-        active_routes.clone(),
-    ));
-    let routing = RoutingEngine::new(
-        paths,
+    crate::test_fixtures::build_pipeline_with_components(
+        dir,
         RoutingMode::Rule,
-        TunExclusions::default(),
-        Some(Arc::clone(&domain_resolver)),
-    );
-    let tracker = Arc::new(ConnectionTracker::new());
-    let pipeline = CorePipeline::with_components(
-        routing,
-        active_routes,
-        fake_ips,
-        dns,
         domain_resolver,
         coordinator,
-        Arc::clone(&tracker),
-    );
-    (pipeline, tracker)
+    )
 }
 
 pub fn sample_probe_tcp_inputs(addr: SocketAddr) -> (ConnectionMeta, RouteDecision) {

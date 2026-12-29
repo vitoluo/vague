@@ -19,7 +19,8 @@ pub(crate) fn output_response(
     cached_for: Duration,
     fake_ips: &FakeIpManager,
 ) -> Result<Vec<u8>> {
-    build_response(wire, qname, qtype, cached_for, Some(fake_ips), None)
+    let message = Message::parse_validated(wire)?;
+    build_response_from_message(&message, qname, qtype, cached_for, Some(fake_ips), None)
 }
 
 struct TestRecord {
@@ -294,4 +295,44 @@ async fn cached_unmodified_records_decrement_ttl_with_ceil_and_saturate() {
             .ttl(),
         1
     );
+}
+
+#[test]
+fn empty_question_error_response_is_allowed_but_empty_noerror_is_rejected() {
+    let qname = "lb._dns-sd._udp.0.2.0.10.in-addr.arpa.";
+    let name = NameBuf::from_str(qname).unwrap();
+    let mut request_builder = MessageBuilder::new_vec();
+    request_builder.set_id(0x1234);
+    request_builder.set_flags(Flags::default().with_rd(true));
+    request_builder
+        .push_question(&name, Rtype::PTR, Class::IN)
+        .unwrap();
+    let request_wire = request_builder.finish();
+
+    let build_empty_response = |rcode| {
+        let mut builder = MessageBuilder::new_vec();
+        builder.set_id(0x1234);
+        builder.set_flags(Flags::default().with_qr(true).with_rd(true));
+        builder.set_rcode(rcode);
+        let root = NameBuf::from_str(".").unwrap();
+        let data_wire = RData::text_to_wire(
+            Rtype::SOA,
+            Class::IN,
+            "www.dnspod.cn. admin.dnspod.cn. 2022052502 1800 900 604800 86400",
+        )
+        .unwrap();
+        let data = RData::parse(Rtype::SOA, Class::IN, WireReader::new(&data_wire)).unwrap();
+        builder
+            .push_record(Section::Authority, &root, Class::IN, 86400, &data)
+            .unwrap();
+        builder.finish()
+    };
+
+    let nxdomain_wire = build_empty_response(Rcode::NXDOMAIN);
+    validate_wire_response(&nxdomain_wire, &request_wire, true).unwrap();
+    validate_response(&nxdomain_wire, qname, 12, true).unwrap();
+
+    let noerror_wire = build_empty_response(Rcode::NOERROR);
+    assert!(validate_wire_response(&noerror_wire, &request_wire, true).is_err());
+    assert!(validate_response(&noerror_wire, qname, 12, true).is_err());
 }

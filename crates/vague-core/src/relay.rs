@@ -48,6 +48,7 @@ impl HalfCopy {
     fn poll_step<R, W>(
         &mut self,
         cx: &mut Context<'_>,
+        direction: &str,
         reader: &mut R,
         writer: &mut W,
     ) -> io::Result<(bool, bool)>
@@ -72,24 +73,39 @@ impl HalfCopy {
                             made_progress = true;
                         }
                     }
-                    Poll::Ready(Err(error)) => return Err(error),
+                    Poll::Ready(Err(error)) => {
+                        return Err(io::Error::new(
+                            error.kind(),
+                            format!("{direction} read: {error}"),
+                        ));
+                    }
                     Poll::Pending => break,
                 }
             }
 
             while self.pos < self.cap {
-                match Pin::new(&mut *writer).poll_write(cx, &self.buf[self.pos..self.cap]) {
+                #[allow(
+                    clippy::indexing_slicing,
+                    reason = "while pos < cap 且 cap <= COPY_BUF_SIZE"
+                )]
+                let pending = &self.buf[self.pos..self.cap];
+                match Pin::new(&mut *writer).poll_write(cx, pending) {
                     Poll::Ready(Ok(0)) => {
                         return Err(io::Error::new(
                             io::ErrorKind::WriteZero,
-                            "写入对端时返回零字节",
+                            format!("{direction} write: 写入对端时返回零字节"),
                         ));
                     }
                     Poll::Ready(Ok(written)) => {
                         self.pos += written;
                         made_progress = true;
                     }
-                    Poll::Ready(Err(error)) => return Err(error),
+                    Poll::Ready(Err(error)) => {
+                        return Err(io::Error::new(
+                            error.kind(),
+                            format!("{direction} write: {error}"),
+                        ));
+                    }
                     Poll::Pending => break,
                 }
             }
@@ -105,7 +121,12 @@ impl HalfCopy {
         if self.is_drained() && !self.shutdown_done {
             match Pin::new(&mut *writer).poll_shutdown(cx) {
                 Poll::Ready(Ok(())) => self.shutdown_done = true,
-                Poll::Ready(Err(error)) => return Err(error),
+                Poll::Ready(Err(error)) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("{direction} shutdown: {error}"),
+                    ));
+                }
                 Poll::Pending => {}
             }
         }
@@ -146,8 +167,8 @@ where
     let mut idle_sleep: Option<Pin<Box<Sleep>>> = None;
 
     poll_fn(|cx| {
-        let (c2u_progress, c2u_more) = c2u.poll_step(cx, client, upstream)?;
-        let (u2c_progress, u2c_more) = u2c.poll_step(cx, upstream, client)?;
+        let (c2u_progress, c2u_more) = c2u.poll_step(cx, "client->upstream", client, upstream)?;
+        let (u2c_progress, u2c_more) = u2c.poll_step(cx, "upstream->client", upstream, client)?;
 
         if c2u.shutdown_done && u2c.shutdown_done {
             return Poll::Ready(Ok(()));

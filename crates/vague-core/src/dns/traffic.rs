@@ -7,7 +7,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{routing::RoutingEngine, tun_flow::TunSessionId};
+use crate::routing::RoutingEngine;
 
 use super::query::DnsResolver;
 
@@ -88,13 +88,18 @@ impl TcpDnsClassifier {
             buf: &mut self.buffered,
             len: old_len,
         };
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "刚 resize 至 old_len + read_limit，old_len 恒 <= buf.len()"
+        )]
+        let tail = &mut guard.buf[old_len..];
         let read_result = if let Some(deadline) = deadline {
-            match timeout_at(deadline, reader.read(&mut guard.buf[old_len..])).await {
+            match timeout_at(deadline, reader.read(tail)).await {
                 Ok(result) => result,
                 Err(_) => return Err(timeout_error("DNS TCP首帧组装超时")),
             }
         } else {
-            reader.read(&mut guard.buf[old_len..]).await
+            reader.read(tail).await
         };
 
         let read = match read_result {
@@ -130,9 +135,14 @@ impl TcpDnsClassifier {
         if self.probe != TcpDnsProbe::Dns {
             return None;
         }
+        let &[len_hi, len_lo] = self.buffered.first_chunk::<DNS_TCP_PREFIX_LEN>()?;
+        let first_len = u16::from_be_bytes([len_hi, len_lo]) as usize;
+        let payload = self
+            .buffered
+            .get(DNS_TCP_PREFIX_LEN..DNS_TCP_PREFIX_LEN + first_len)?;
 
         Some(DnsTcpSession {
-            first_frame: self.buffered,
+            first_payload: payload.to_vec(),
             first_byte_at: self.first_byte_at?,
         })
     }
@@ -143,11 +153,10 @@ impl TcpDnsClassifier {
         }
         self.first_byte_at.get_or_insert_with(Instant::now);
 
-        if self.buffered.len() < DNS_TCP_PREFIX_LEN {
+        let Some(&[len_hi, len_lo]) = self.buffered.first_chunk::<DNS_TCP_PREFIX_LEN>() else {
             return;
-        }
-
-        let message_len = u16::from_be_bytes([self.buffered[0], self.buffered[1]]) as usize;
+        };
+        let message_len = u16::from_be_bytes([len_hi, len_lo]) as usize;
         if message_len < DNS_HEADER_LEN {
             self.probe = TcpDnsProbe::NotDns;
             return;
@@ -158,7 +167,12 @@ impl TcpDnsClassifier {
             return;
         }
 
-        let status = Protocol::Dns.probe(&self.buffered[DNS_TCP_PREFIX_LEN..]);
+        #[allow(
+            clippy::indexing_slicing,
+            reason = "已校验 self.buffered.len() >= DNS_TCP_MIN_FRAME_LEN > DNS_TCP_PREFIX_LEN"
+        )]
+        let payload = &self.buffered[DNS_TCP_PREFIX_LEN..];
+        let status = Protocol::Dns.probe(payload);
         if status == DetectionStatus::NoMatch {
             self.probe = TcpDnsProbe::NotDns;
             return;
@@ -166,13 +180,11 @@ impl TcpDnsClassifier {
         self.candidate = true;
 
         let frame_end = DNS_TCP_PREFIX_LEN + message_len;
-        if self.buffered.len() < frame_end {
+        let Some(frame) = self.buffered.get(DNS_TCP_PREFIX_LEN..frame_end) else {
             return;
-        }
+        };
 
-        self.probe = if WireMessage::parse_validated(&self.buffered[DNS_TCP_PREFIX_LEN..frame_end])
-            .is_ok()
-        {
+        self.probe = if WireMessage::parse_validated(frame).is_ok() {
             TcpDnsProbe::Dns
         } else {
             TcpDnsProbe::NotDns
@@ -180,11 +192,10 @@ impl TcpDnsClassifier {
     }
 
     fn remaining_to_read(&self) -> usize {
-        if self.buffered.len() < DNS_TCP_PREFIX_LEN {
+        let Some(&[len_hi, len_lo]) = self.buffered.first_chunk::<DNS_TCP_PREFIX_LEN>() else {
             return DNS_TCP_PREFIX_LEN - self.buffered.len();
-        }
-
-        let message_len = u16::from_be_bytes([self.buffered[0], self.buffered[1]]) as usize;
+        };
+        let message_len = u16::from_be_bytes([len_hi, len_lo]) as usize;
         if message_len < DNS_HEADER_LEN {
             return 0;
         }
@@ -206,7 +217,7 @@ impl TcpDnsClassifier {
 
 /// 已确认的DNS/TCP连接；仅对DNS长度帧应用组帧和无进展期限。
 pub struct DnsTcpSession {
-    first_frame: Vec<u8>,
+    first_payload: Vec<u8>,
     first_byte_at: Instant,
 }
 
@@ -219,45 +230,45 @@ impl DnsTcpSession {
     }
 
     /// 服务TUN上的DNS/TCP连接，并将该流ID传入DNS处理日志。
-    pub async fn serve_for_session<S>(
+    pub async fn serve_for_flow<S>(
         self,
         stream: &mut S,
         resolver: &DnsResolver,
-        session: TunSessionId,
+        flow_id: u64,
     ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        self.serve_inner(stream, resolver, Some(session), true, None)
+        self.serve_inner(stream, resolver, Some(flow_id), true, None)
             .await
     }
 
     /// 服务TUN上的DNS/TCP连接，并按路由表预判直连 SVCB/HTTPS 是否透传上游。
-    pub async fn serve_for_session_with_routing<S>(
+    pub async fn serve_for_flow_with_routing<S>(
         self,
         stream: &mut S,
         resolver: &DnsResolver,
-        session: TunSessionId,
+        flow_id: u64,
         routing: Option<&RoutingEngine>,
     ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        self.serve_inner(stream, resolver, Some(session), true, routing)
+        self.serve_inner(stream, resolver, Some(flow_id), true, routing)
             .await
     }
 
     /// 服务排除流的DNS/TCP连接，返回真实记录且不生成Fake-IP。
-    pub async fn serve_real_for_session<S>(
+    pub async fn serve_real_for_flow<S>(
         self,
         stream: &mut S,
         resolver: &DnsResolver,
-        session: TunSessionId,
+        flow_id: u64,
     ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        self.serve_inner(stream, resolver, Some(session), false, None)
+        self.serve_inner(stream, resolver, Some(flow_id), false, None)
             .await
     }
 
@@ -265,7 +276,7 @@ impl DnsTcpSession {
         self,
         stream: &mut S,
         resolver: &DnsResolver,
-        session: Option<TunSessionId>,
+        flow_id: Option<u64>,
         fake_ip: bool,
         routing: Option<&RoutingEngine>,
     ) -> io::Result<()>
@@ -277,13 +288,12 @@ impl DnsTcpSession {
             return Err(timeout_error("DNS TCP首帧组装超时"));
         }
 
-        let first_len = u16::from_be_bytes([self.first_frame[0], self.first_frame[1]]) as usize;
         let mut last_progress = Instant::now();
         write_dns_response(
             stream,
             resolver,
-            &self.first_frame[DNS_TCP_PREFIX_LEN..DNS_TCP_PREFIX_LEN + first_len],
-            session,
+            &self.first_payload,
+            flow_id,
             fake_ip,
             routing,
             &mut last_progress,
@@ -304,10 +314,12 @@ impl DnsTcpSession {
             }
 
             let frame_started_at = last_progress;
-            if read < DNS_TCP_PREFIX_LEN {
+            if let Some(prefix_tail) = prefix.get_mut(read..)
+                && !prefix_tail.is_empty()
+            {
                 read_exact_frame(
                     stream,
-                    &mut prefix[read..],
+                    prefix_tail,
                     frame_started_at + DNS_TCP_FRAME_BUDGET,
                     &mut last_progress,
                 )
@@ -331,7 +343,7 @@ impl DnsTcpSession {
                 stream,
                 resolver,
                 &request,
-                session,
+                flow_id,
                 fake_ip,
                 routing,
                 &mut last_progress,
@@ -356,7 +368,7 @@ async fn write_dns_response<S>(
     stream: &mut S,
     resolver: &DnsResolver,
     request: &[u8],
-    session: Option<TunSessionId>,
+    flow_id: Option<u64>,
     fake_ip: bool,
     routing: Option<&RoutingEngine>,
     last_progress: &mut Instant,
@@ -364,13 +376,13 @@ async fn write_dns_response<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    let response = match (session, fake_ip) {
-        (Some(session), true) => {
+    let response = match (flow_id, fake_ip) {
+        (Some(flow_id), true) => {
             resolver
-                .query_wire_for_session_with_routing(request, session, routing)
+                .query_wire_for_flow_with_routing(request, flow_id, routing)
                 .await
         }
-        (Some(session), false) => resolver.query_wire_real_for_session(request, session).await,
+        (Some(flow_id), false) => resolver.query_wire_real_for_flow(request, flow_id).await,
         (None, true) => resolver.query_wire_with_routing(request, routing).await,
         (None, false) => resolver.query_wire_real(request).await,
     }
@@ -403,7 +415,7 @@ where
                 "DNS TCP帧未接收完整",
             ));
         }
-        remaining = &mut remaining[read..];
+        remaining = remaining.get_mut(read..).unwrap_or(&mut []);
     }
     Ok(())
 }
@@ -447,7 +459,7 @@ where
                 "DNS TCP响应写入失败",
             ));
         }
-        remaining = &remaining[written..];
+        remaining = remaining.get(written..).unwrap_or(&[]);
         *last_progress = Instant::now();
     }
     writer_flush(writer, last_progress).await

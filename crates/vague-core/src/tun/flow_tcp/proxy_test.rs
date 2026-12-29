@@ -27,7 +27,7 @@ use crate::probe::{ProbeEvent, ProbeProtocol, ProbeTarget, ProbeTrigger};
 use crate::routing::process_exclusion::FlowEndpoints;
 use crate::routing::{MatchSource, RouteAction, RouteDecision, TrackPolicy};
 use crate::ss::SsProxyClient;
-use crate::tracker::{ConnectionTracker, InboundType};
+use crate::tracker::ConnectionTracker;
 
 #[tokio::test]
 async fn preparation_failure_does_not_prevent_dns_classification() {
@@ -151,7 +151,7 @@ async fn proxy_tcp_counts_replayed_client_upload_and_early_server_download() {
     let tracker = Arc::new(ConnectionTracker::new());
     let ops = StubTcpOps::new(decision, Arc::clone(&tracker), Some(ss_client));
     let (_stop, session) = test_tcp_session();
-    let forward_task = tokio::spawn(async move { forward_tcp_with(Box::new(client_stream), session, &ops).await });
+    let forward_task = tokio::spawn(async move { forward_tcp_with(Box::new(client_stream), 1, session, &ops).await });
 
     client_peer.write_all(b"\x00").await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -205,8 +205,7 @@ fn emit_probe_ip(pipeline: &CorePipeline, ip: IpAddr) {
         target: ProbeTarget::Ip(ip),
         protocol: ProbeProtocol::Tcp,
         trigger: ProbeTrigger::TcpConnectFailed,
-        inbound: InboundType::Tun,
-        connection_id: None,
+        inbound: crate::routing::InboundKind::Tun,
         flow_id: None,
         destination_port: 443,
         source_ip: "198.18.0.1".parse().unwrap(),
@@ -227,8 +226,8 @@ async fn tun_tcp_temp_probe_handles_classification_eof_early_data_and_unknown_ta
     let (client_stream, mut client_peer) = MemoryTcpFlow::new("198.18.0.1:54110".parse().unwrap(), dst_eof, 1024);
     client_peer.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
     let (_stop, session) = test_tcp_session();
-    let ops = ProductionTcpFlowOperations { pipeline: &pipeline, resolver: pipeline.dns(), session_id: session.id() };
-    let report = forward_tcp_with(Box::new(client_stream), session, &ops).await;
+    let ops = ProductionTcpFlowOperations { pipeline: &pipeline, resolver: pipeline.dns(), flow_id: 2 };
+    let report = forward_tcp_with(Box::new(client_stream), 2, session, &ops).await;
     assert_eq!(report.close_reason, TcpCloseReason::IoError);
     assert!(!pipeline.temp_probe().has_temp_route(&ProbeTarget::Ip(dst_eof.ip())));
 
@@ -254,8 +253,8 @@ async fn tun_tcp_temp_probe_handles_classification_eof_early_data_and_unknown_ta
     let (_stop3, session3) = test_tcp_session();
     let p_clone = pipeline.clone();
     let task3 = tokio::spawn(async move {
-        let ops3 = ProductionTcpFlowOperations { pipeline: &p_clone, resolver: p_clone.dns(), session_id: session3.id() };
-        forward_tcp_with(Box::new(client_stream3), session3, &ops3).await
+        let ops3 = ProductionTcpFlowOperations { pipeline: &p_clone, resolver: p_clone.dns(), flow_id: 3 };
+        forward_tcp_with(Box::new(client_stream3), 3, session3, &ops3).await
     });
     client_peer3.write_all(b"\x00").await.unwrap();
     let mut early_buf = [0_u8; 8];

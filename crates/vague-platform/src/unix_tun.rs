@@ -12,7 +12,7 @@ pub(crate) struct IfAddrsGuard(pub(crate) *mut libc::ifaddrs);
 impl Drop for IfAddrsGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // 该链表由 getifaddrs 分配，并由此 guard 唯一释放。
+            // SAFETY: `self.0` 非空且由 `getifaddrs` 分配，由本 `Drop` 实现唯一释放。
             unsafe { libc::freeifaddrs(self.0) };
         }
     }
@@ -20,7 +20,7 @@ impl Drop for IfAddrsGuard {
 
 pub(crate) fn interface_index(name: &str) -> io::Result<u32> {
     let name = CString::new(name)?;
-    // name 是有效的 NUL 结尾 C 字符串。
+    // SAFETY: `name` 为有效的 NUL 结尾 C 字符串。
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
     if index == 0 {
         Err(io::Error::last_os_error())
@@ -31,7 +31,7 @@ pub(crate) fn interface_index(name: &str) -> io::Result<u32> {
 
 pub(crate) fn interface_name(index: u32) -> io::Result<String> {
     let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
-    // name 是足够大的可写 IFNAMSIZ 缓冲区，index 来自调用方或系统路由。
+    // SAFETY: `name` 为容量 `IFNAMSIZ` 的可写缓冲区，满足 `if_indextoname` 要求。
     if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
         let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::ENXIO) || error.raw_os_error() == Some(libc::ENODEV) {
@@ -39,7 +39,7 @@ pub(crate) fn interface_name(index: u32) -> io::Result<String> {
         }
         return Err(error);
     }
-    // if_indextoname 成功后写入的缓冲区以 NUL 结尾。
+    // SAFETY: `if_indextoname` 成功后保证在 `name` 缓冲区内写入 NUL 结尾字符串。
     Ok(unsafe { CStr::from_ptr(name.as_ptr()) }
         .to_string_lossy()
         .into_owned())
@@ -60,33 +60,25 @@ pub(crate) fn route_interface_index(route: &Route, platform_label: &str) -> io::
     let name = interface_name(index)?;
 
     let mut head = ptr::null_mut::<libc::ifaddrs>();
-    // getifaddrs 初始化 head；后续由 IfAddrsGuard 释放返回链表。
+    // SAFETY: `head` 为栈上可写指针，`getifaddrs` 成功后由 `IfAddrsGuard` 唯一释放。
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let list = IfAddrsGuard(head);
-    let mut found = false;
     let mut is_up = false;
     let mut current = list.0;
     while !current.is_null() {
-        // current 沿 getifaddrs 链表移动，直至空指针。
+        // SAFETY: `current` 非空且指向 `list` 内有效的 `ifaddrs` 链表节点。
         let entry = unsafe { &*current };
         if !entry.ifa_name.is_null()
-            // ifa_name 由 getifaddrs 提供并保证以 NUL 结尾。
+            // SAFETY: `entry.ifa_name` 已判非空且由 `getifaddrs` 保证以 NUL 结尾。
             && unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes() == name.as_bytes()
         {
-            found = true;
             is_up |= entry.ifa_flags & libc::IFF_UP as u32 != 0;
         }
         current = entry.ifa_next;
     }
 
-    if !found {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("{platform_label} 路由接口 {index} 不存在"),
-        ));
-    }
     if !is_up {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,

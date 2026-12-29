@@ -1,9 +1,8 @@
 use std::sync::atomic::Ordering;
-use tokio::time::Instant;
 
 use super::{
-    ActiveConnection, ConnectionSnapshot, MAX_RECENTLY_CLOSED, TrackerInner, TrackerSnapshot,
-    TrackerState, TrafficSummary,
+    ActiveConnection, CloseReason, ConnectionSnapshot, MAX_RECENTLY_CLOSED, TrackerInner,
+    TrackerSnapshot, TrackerState, TrafficSummary,
 };
 
 pub(super) fn build_connection_snapshot(
@@ -51,7 +50,8 @@ pub(super) fn finalize_closed_entry(
         .push_back(build_connection_snapshot(id, entry, up, down, 0, 0));
 }
 
-pub(super) fn trigger_close(entry: ActiveConnection) {
+pub(super) fn trigger_close(entry: ActiveConnection, reason: CloseReason) {
+    entry.close_reason.store(reason.to_u8(), Ordering::Release);
     entry.cancel_tx.send_replace(true);
     if let Some(close_cb) = entry.close_cb {
         close_cb();
@@ -89,7 +89,7 @@ pub(super) fn sample_once_inner(inner: &TrackerInner) -> TrackerSnapshot {
         let mut state = inner
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let upload_rate = total_upload.saturating_sub(state.last_total_upload);
         let download_rate = total_download.saturating_sub(state.last_total_download);
         state.last_total_upload = total_upload;
@@ -111,22 +111,9 @@ pub(super) fn sample_once_inner(inner: &TrackerInner) -> TrackerSnapshot {
         }
     };
     inner.snapshot_tx.send_replace(snapshot.clone());
-    notify_sample_hook(inner, &snapshot, Instant::now());
     snapshot
 }
 
-fn notify_sample_hook(inner: &TrackerInner, snapshot: &TrackerSnapshot, sample_at: Instant) {
-    let hook = inner
-        .sample_hook
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    if let Some(hook) = hook {
-        hook(snapshot, sample_at);
-    }
-}
-
 pub(super) fn format_shanghai_rfc3339() -> String {
-    let offset = chrono::FixedOffset::east_opt(8 * 3600).expect("Asia/Shanghai 时区偏移有效");
-    chrono::Utc::now().with_timezone(&offset).to_rfc3339()
+    vague_common::log::shanghai_rfc3339()
 }

@@ -12,40 +12,12 @@ use anyhow::{Result, anyhow, bail};
 use ipnet::IpNet;
 
 use super::matcher::{GeoIpMatcher, GeoSiteMatcher, IpRangeSetBuilder};
+pub use vague_rule::geosite::{GeoSiteAttrFilter, GeoSiteQuery};
 
 const WIRE_TYPE_VARINT: u8 = 0;
 const WIRE_TYPE_FIXED64: u8 = 1;
 const WIRE_TYPE_BYTES: u8 = 2;
 const WIRE_TYPE_FIXED32: u8 = 5;
-
-/// Geosite 条目属性过滤条件（`@attr` 或 `@!attr`）。
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct GeoSiteAttrFilter {
-    pub name: String,
-    pub negated: bool,
-}
-
-/// Geosite 查询键，包含标准化小写分组代码与属性过滤条件。
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct GeoSiteQuery {
-    pub code: String,
-    pub attrs: Vec<GeoSiteAttrFilter>,
-}
-
-impl GeoSiteQuery {
-    /// 构建标准化后的 Geosite 查询键。
-    pub fn new(code: impl Into<String>, attrs: Vec<GeoSiteAttrFilter>) -> Self {
-        let code = code.into().trim().to_ascii_lowercase();
-        let attrs = attrs
-            .into_iter()
-            .map(|attr| GeoSiteAttrFilter {
-                name: attr.name.trim().to_ascii_lowercase(),
-                negated: attr.negated,
-            })
-            .collect();
-        Self { code, attrs }
-    }
-}
 
 /// Geosite 域名规则类型，与 V2Ray protobuf 枚举对齐。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,20 +53,81 @@ struct FileFingerprint {
     modified: Option<SystemTime>,
 }
 
+struct CachedGeoFile<T> {
+    path: PathBuf,
+    fingerprint: Option<FileFingerprint>,
+    load_failed: bool,
+    last_failed_fingerprint: Option<FileFingerprint>,
+    data: T,
+}
+
+impl<T> CachedGeoFile<T> {
+    fn new(path: PathBuf, data: T) -> Self {
+        Self {
+            path,
+            fingerprint: None,
+            load_failed: false,
+            last_failed_fingerprint: None,
+            data,
+        }
+    }
+
+    fn invalidate(&mut self, clear_data: impl FnOnce(&mut T)) {
+        clear_data(&mut self.data);
+        self.fingerprint = None;
+        self.load_failed = false;
+        self.last_failed_fingerprint = None;
+    }
+
+    fn record_success(&mut self, fingerprint: Option<FileFingerprint>) {
+        self.fingerprint = fingerprint;
+        self.load_failed = false;
+        self.last_failed_fingerprint = None;
+    }
+
+    fn record_failure(&mut self, label: &str, error: &anyhow::Error, current_fp: Option<FileFingerprint>) {
+        crate::log::warning(format_args!(
+            "加载 {label} 失败（{}）：{error}",
+            self.path.display()
+        ));
+        self.load_failed = true;
+        self.last_failed_fingerprint = current_fp;
+    }
+
+    /// 检查指纹并返回下一步动作：`Ok(Some(fp))` 表示需事务重载，`Ok(None)` 表示可跳过，`Err(fp)` 表示继续增量检查。
+    fn check_fingerprint(&mut self, has_valid_state: bool) -> Result<Option<Option<FileFingerprint>>, Option<FileFingerprint>> {
+        let current_fp = read_file_fingerprint(&self.path);
+        if has_valid_state && current_fp != self.fingerprint {
+            if self.load_failed && current_fp == self.last_failed_fingerprint {
+                return Ok(None);
+            }
+            return Ok(Some(current_fp));
+        }
+        if has_valid_state && current_fp == self.fingerprint {
+            self.load_failed = false;
+            self.last_failed_fingerprint = None;
+        }
+        if !has_valid_state && self.load_failed {
+            if current_fp == self.last_failed_fingerprint {
+                return Ok(None);
+            }
+            return Ok(Some(current_fp));
+        }
+        Err(current_fp)
+    }
+}
+
+#[derive(Default)]
+struct GeoSiteData {
+    raw: HashMap<String, Vec<RawGeoSiteDomain>>,
+    missing_codes: HashSet<String>,
+    matchers: HashMap<GeoSiteQuery, Arc<GeoSiteMatcher>>,
+}
+
 /// Geodata 按需加载与编译缓存仓库。
 pub struct GeoDataStore {
-    geosite_path: PathBuf,
-    geoip_path: PathBuf,
-    raw_geosites: HashMap<String, Vec<RawGeoSiteDomain>>,
-    missing_geosite_codes: HashSet<String>,
-    geosite_matchers: HashMap<GeoSiteQuery, Arc<GeoSiteMatcher>>,
-    geosite_fingerprint: Option<FileFingerprint>,
-    geosite_load_failed: bool,
-    geosite_last_failed_fingerprint: Option<FileFingerprint>,
-    geoip_matchers: HashMap<String, Arc<GeoIpMatcher>>,
-    geoip_fingerprint: Option<FileFingerprint>,
-    geoip_load_failed: bool,
-    geoip_last_failed_fingerprint: Option<FileFingerprint>,
+    geosite: CachedGeoFile<GeoSiteData>,
+    geoip: CachedGeoFile<HashMap<String, Arc<GeoIpMatcher>>>,
     empty_geosite: Arc<GeoSiteMatcher>,
     empty_geoip: Arc<GeoIpMatcher>,
 }
@@ -103,18 +136,8 @@ impl GeoDataStore {
     /// 基于指定 `geosite.dat` 与 `geoip.dat` 路径创建空仓库。
     pub fn new(geosite_path: PathBuf, geoip_path: PathBuf) -> Self {
         Self {
-            geosite_path,
-            geoip_path,
-            raw_geosites: HashMap::new(),
-            missing_geosite_codes: HashSet::new(),
-            geosite_matchers: HashMap::new(),
-            geosite_fingerprint: None,
-            geosite_load_failed: false,
-            geosite_last_failed_fingerprint: None,
-            geoip_matchers: HashMap::new(),
-            geoip_fingerprint: None,
-            geoip_load_failed: false,
-            geoip_last_failed_fingerprint: None,
+            geosite: CachedGeoFile::new(geosite_path, GeoSiteData::default()),
+            geoip: CachedGeoFile::new(geoip_path, HashMap::new()),
             empty_geosite: Arc::new(GeoSiteMatcher::empty()),
             empty_geoip: Arc::new(GeoIpMatcher::empty()),
         }
@@ -128,121 +151,96 @@ impl GeoDataStore {
 
     /// 使 Geosite 缓存及匹配器失效。
     pub fn invalidate_geosite(&mut self) {
-        self.raw_geosites.clear();
-        self.missing_geosite_codes.clear();
-        self.geosite_matchers.clear();
-        self.geosite_fingerprint = None;
-        self.geosite_load_failed = false;
-        self.geosite_last_failed_fingerprint = None;
+        self.geosite.invalidate(|data| {
+            data.raw.clear();
+            data.missing_codes.clear();
+            data.matchers.clear();
+        });
     }
 
     /// 使 GeoIP 缓存及匹配器失效。
     pub fn invalidate_geoip(&mut self) {
-        self.geoip_matchers.clear();
-        self.geoip_fingerprint = None;
-        self.geoip_load_failed = false;
-        self.geoip_last_failed_fingerprint = None;
+        self.geoip.invalidate(HashMap::clear);
     }
 
     /// 事务性保旧重载指定的 Geosite 查询列表；仅新文件解析成功时原子替换旧缓存并返回 `true`。
     pub fn reload_geosites(&mut self, queries: &[GeoSiteQuery]) -> bool {
-        self.load_geosites_transactional(queries)
+        let current_fp = read_file_fingerprint(&self.geosite.path);
+        self.load_geosites_transactional(queries, current_fp)
     }
 
     /// 事务性保旧重载指定的 GeoIP 分组列表；仅新文件解析成功时原子替换旧缓存并返回 `true`。
     pub fn reload_geoips(&mut self, codes: &[String]) -> bool {
-        self.load_geoips_transactional(codes)
+        let current_fp = read_file_fingerprint(&self.geoip.path);
+        self.load_geoips_transactional(codes, current_fp)
     }
 
     /// 增量按需加载并编译指定的 Geosite 查询列表；若因文件更新或从失败恢复而替换缓存则返回 `true`。
     pub fn ensure_geosites(&mut self, queries: &[GeoSiteQuery]) -> bool {
-        if queries.is_empty() || self.geosite_path.as_os_str().is_empty() {
+        if queries.is_empty() || self.geosite.path.as_os_str().is_empty() {
             return false;
         }
-        let current_fp = read_file_fingerprint(&self.geosite_path);
-        let has_valid_state = self.geosite_fingerprint.is_some()
-            || !self.raw_geosites.is_empty()
-            || !self.missing_geosite_codes.is_empty()
-            || !self.geosite_matchers.is_empty();
-
-        // 已存在有效缓存且文件指纹发生变化：事务性全量重载，解析失败时保留旧缓存。
-        if has_valid_state && current_fp != self.geosite_fingerprint {
-            if self.geosite_load_failed && current_fp == self.geosite_last_failed_fingerprint {
-                return false;
-            }
-            return self.load_geosites_transactional(queries);
-        }
-
-        // 文件指纹回到既有有效版本：清除历史失败标记。
-        if has_valid_state && current_fp == self.geosite_fingerprint {
-            self.geosite_load_failed = false;
-            self.geosite_last_failed_fingerprint = None;
-        }
-
-        // 尚未建立有效缓存且上次加载失败：相同指纹不重复读盘告警，新指纹触发恢复加载。
-        if !has_valid_state && self.geosite_load_failed {
-            if current_fp == self.geosite_last_failed_fingerprint {
-                return false;
-            }
-            return self.load_geosites_transactional(queries);
-        }
+        let has_valid_state = self.geosite.fingerprint.is_some()
+            || !self.geosite.data.raw.is_empty()
+            || !self.geosite.data.missing_codes.is_empty()
+            || !self.geosite.data.matchers.is_empty();
+        let current_fp = match self.geosite.check_fingerprint(has_valid_state) {
+            Ok(Some(fp)) => return self.load_geosites_transactional_with_existing(queries, fp),
+            Ok(None) => return false,
+            Err(fp) => fp,
+        };
 
         let mut needed_codes = HashSet::new();
         for query in queries {
             if !query.code.is_empty()
-                && !self.raw_geosites.contains_key(&query.code)
-                && !self.missing_geosite_codes.contains(&query.code)
+                && !self.geosite.data.raw.contains_key(&query.code)
+                && !self.geosite.data.missing_codes.contains(&query.code)
             {
                 needed_codes.insert(query.code.clone());
             }
         }
 
         if !needed_codes.is_empty() {
-            match load_geosite_entries(&self.geosite_path, &needed_codes) {
+            match load_geosite_entries(&self.geosite.path, &needed_codes) {
                 Ok(LoadedEntries {
                     fingerprint,
                     entries,
                 }) => {
-                    self.geosite_fingerprint = fingerprint;
-                    self.geosite_load_failed = false;
-                    self.geosite_last_failed_fingerprint = None;
+                    self.geosite.record_success(fingerprint);
                     for code in needed_codes {
                         if let Some(domains) = entries.get(&code) {
-                            self.raw_geosites.insert(code, domains.clone());
+                            self.geosite.data.raw.insert(code, domains.clone());
                         } else {
                             crate::log::warning(format_args!(
                                 "geosite.dat 中未找到规则分组：{code}"
                             ));
-                            self.missing_geosite_codes.insert(code);
+                            self.geosite.data.missing_codes.insert(code);
                         }
                     }
                 }
                 Err(error) => {
-                    crate::log::warning(format_args!(
-                        "加载 geosite.dat 失败（{}）：{error}",
-                        self.geosite_path.display()
-                    ));
-                    self.geosite_load_failed = true;
-                    self.geosite_last_failed_fingerprint = current_fp;
+                    self.geosite.record_failure("geosite.dat", &error, current_fp);
                 }
             }
         }
 
         for query in queries {
-            if self.geosite_matchers.contains_key(query) {
+            if self.geosite.data.matchers.contains_key(query) {
                 continue;
             }
-            if let Some(domains) = self.raw_geosites.get(&query.code) {
+            if let Some(domains) = self.geosite.data.raw.get(&query.code) {
                 let filtered: Vec<&RawGeoSiteDomain> = domains
                     .iter()
                     .filter(|domain| matches_attr_filters(domain, &query.attrs))
                     .collect();
-                self.geosite_matchers.insert(
+                self.geosite.data.matchers.insert(
                     query.clone(),
                     Arc::new(GeoSiteMatcher::from_domains(&filtered)),
                 );
-            } else if !self.geosite_load_failed {
-                self.geosite_matchers
+            } else if !self.geosite.load_failed {
+                self.geosite
+                    .data
+                    .matchers
                     .insert(query.clone(), Arc::clone(&self.empty_geosite));
             }
         }
@@ -250,11 +248,41 @@ impl GeoDataStore {
         false
     }
 
-    fn load_geosites_transactional(&mut self, queries: &[GeoSiteQuery]) -> bool {
-        if self.geosite_path.as_os_str().is_empty() {
+    fn load_geosites_transactional_with_existing(
+        &mut self,
+        queries: &[GeoSiteQuery],
+        current_fp: Option<FileFingerprint>,
+    ) -> bool {
+        let mut merged_queries: Vec<GeoSiteQuery> =
+            self.geosite.data.matchers.keys().cloned().collect();
+        merged_queries.extend(queries.iter().cloned());
+        let mut extra_codes: HashSet<String> = self.geosite.data.raw.keys().cloned().collect();
+        extra_codes.extend(self.geosite.data.missing_codes.iter().cloned());
+        self.load_geosites_transactional_inner(&merged_queries, &extra_codes, current_fp)
+    }
+
+    fn load_geosites_transactional(
+        &mut self,
+        queries: &[GeoSiteQuery],
+        current_fp: Option<FileFingerprint>,
+    ) -> bool {
+        self.load_geosites_transactional_inner(queries, &HashSet::new(), current_fp)
+    }
+
+    fn load_geosites_transactional_inner(
+        &mut self,
+        queries: &[GeoSiteQuery],
+        extra_codes: &HashSet<String>,
+        current_fp: Option<FileFingerprint>,
+    ) -> bool {
+        if self.geosite.path.as_os_str().is_empty() {
             return false;
         }
-        let mut all_codes = HashSet::new();
+        let mut all_codes: HashSet<String> = extra_codes
+            .iter()
+            .filter(|code| !code.is_empty())
+            .cloned()
+            .collect();
         for query in queries {
             if !query.code.is_empty() {
                 all_codes.insert(query.code.clone());
@@ -263,8 +291,7 @@ impl GeoDataStore {
         if all_codes.is_empty() {
             return false;
         }
-        let current_fp = read_file_fingerprint(&self.geosite_path);
-        match load_geosite_entries(&self.geosite_path, &all_codes) {
+        match load_geosite_entries(&self.geosite.path, &all_codes) {
             Ok(LoadedEntries {
                 fingerprint,
                 entries,
@@ -297,21 +324,16 @@ impl GeoDataStore {
                         next_matchers.insert(query.clone(), Arc::clone(&self.empty_geosite));
                     }
                 }
-                self.raw_geosites = next_raw;
-                self.missing_geosite_codes = next_missing;
-                self.geosite_matchers = next_matchers;
-                self.geosite_fingerprint = fingerprint;
-                self.geosite_load_failed = false;
-                self.geosite_last_failed_fingerprint = None;
+                self.geosite.data = GeoSiteData {
+                    raw: next_raw,
+                    missing_codes: next_missing,
+                    matchers: next_matchers,
+                };
+                self.geosite.record_success(fingerprint);
                 true
             }
             Err(error) => {
-                crate::log::warning(format_args!(
-                    "加载 geosite.dat 失败（{}）：{error}",
-                    self.geosite_path.display()
-                ));
-                self.geosite_load_failed = true;
-                self.geosite_last_failed_fingerprint = current_fp;
+                self.geosite.record_failure("geosite.dat", &error, current_fp);
                 false
             }
         }
@@ -319,35 +341,25 @@ impl GeoDataStore {
 
     /// 增量按需加载并编译指定的 GeoIP 分组列表；若因文件更新或从失败恢复而替换缓存则返回 `true`。
     pub fn ensure_geoips(&mut self, codes: &[String]) -> bool {
-        if codes.is_empty() || self.geoip_path.as_os_str().is_empty() {
+        if codes.is_empty() || self.geoip.path.as_os_str().is_empty() {
             return false;
         }
-        let current_fp = read_file_fingerprint(&self.geoip_path);
-        let has_valid_state = self.geoip_fingerprint.is_some() || !self.geoip_matchers.is_empty();
-
-        if has_valid_state && current_fp != self.geoip_fingerprint {
-            if self.geoip_load_failed && current_fp == self.geoip_last_failed_fingerprint {
-                return false;
+        let has_valid_state =
+            self.geoip.fingerprint.is_some() || !self.geoip.data.is_empty();
+        let current_fp = match self.geoip.check_fingerprint(has_valid_state) {
+            Ok(Some(fp)) => {
+                let mut merged: Vec<String> = self.geoip.data.keys().cloned().collect();
+                merged.extend(codes.iter().cloned());
+                return self.load_geoips_transactional(&merged, fp);
             }
-            return self.load_geoips_transactional(codes);
-        }
-
-        if has_valid_state && current_fp == self.geoip_fingerprint {
-            self.geoip_load_failed = false;
-            self.geoip_last_failed_fingerprint = None;
-        }
-
-        if !has_valid_state && self.geoip_load_failed {
-            if current_fp == self.geoip_last_failed_fingerprint {
-                return false;
-            }
-            return self.load_geoips_transactional(codes);
-        }
+            Ok(None) => return false,
+            Err(fp) => fp,
+        };
 
         let mut needed_codes = HashSet::new();
         for code in codes {
             let normalized = code.trim().to_ascii_lowercase();
-            if !normalized.is_empty() && !self.geoip_matchers.contains_key(&normalized) {
+            if !normalized.is_empty() && !self.geoip.data.contains_key(&normalized) {
                 needed_codes.insert(normalized);
             }
         }
@@ -356,40 +368,38 @@ impl GeoDataStore {
             return false;
         }
 
-        match load_geoip_entries(&self.geoip_path, &needed_codes) {
+        match load_geoip_entries(&self.geoip.path, &needed_codes) {
             Ok(LoadedEntries {
                 fingerprint,
                 entries,
             }) => {
-                self.geoip_fingerprint = fingerprint;
-                self.geoip_load_failed = false;
-                self.geoip_last_failed_fingerprint = None;
+                self.geoip.record_success(fingerprint);
                 for code in needed_codes {
                     if let Some(raw) = entries.get(&code) {
                         let matcher = compile_geoip_matcher(raw);
-                        self.geoip_matchers.insert(code, Arc::new(matcher));
+                        self.geoip.data.insert(code, Arc::new(matcher));
                     } else {
                         crate::log::warning(format_args!("geoip.dat 中未找到规则分组：{code}"));
-                        self.geoip_matchers
+                        self.geoip
+                            .data
                             .insert(code, Arc::clone(&self.empty_geoip));
                     }
                 }
             }
             Err(error) => {
-                crate::log::warning(format_args!(
-                    "加载 geoip.dat 失败（{}）：{error}",
-                    self.geoip_path.display()
-                ));
-                self.geoip_load_failed = true;
-                self.geoip_last_failed_fingerprint = current_fp;
+                self.geoip.record_failure("geoip.dat", &error, current_fp);
             }
         }
 
         false
     }
 
-    fn load_geoips_transactional(&mut self, codes: &[String]) -> bool {
-        if self.geoip_path.as_os_str().is_empty() {
+    fn load_geoips_transactional(
+        &mut self,
+        codes: &[String],
+        current_fp: Option<FileFingerprint>,
+    ) -> bool {
+        if self.geoip.path.as_os_str().is_empty() {
             return false;
         }
         let mut all_codes = HashSet::new();
@@ -402,8 +412,7 @@ impl GeoDataStore {
         if all_codes.is_empty() {
             return false;
         }
-        let current_fp = read_file_fingerprint(&self.geoip_path);
-        match load_geoip_entries(&self.geoip_path, &all_codes) {
+        match load_geoip_entries(&self.geoip.path, &all_codes) {
             Ok(LoadedEntries {
                 fingerprint,
                 entries,
@@ -418,19 +427,12 @@ impl GeoDataStore {
                         next_matchers.insert(code, Arc::clone(&self.empty_geoip));
                     }
                 }
-                self.geoip_matchers = next_matchers;
-                self.geoip_fingerprint = fingerprint;
-                self.geoip_load_failed = false;
-                self.geoip_last_failed_fingerprint = None;
+                self.geoip.data = next_matchers;
+                self.geoip.record_success(fingerprint);
                 true
             }
             Err(error) => {
-                crate::log::warning(format_args!(
-                    "加载 geoip.dat 失败（{}）：{error}",
-                    self.geoip_path.display()
-                ));
-                self.geoip_load_failed = true;
-                self.geoip_last_failed_fingerprint = current_fp;
+                self.geoip.record_failure("geoip.dat", &error, current_fp);
                 false
             }
         }
@@ -438,19 +440,30 @@ impl GeoDataStore {
 
     /// 获取已编译的 Geosite 匹配器；未加载或缺失时返回空匹配器。
     pub fn get_geosite(&self, query: &GeoSiteQuery) -> Arc<GeoSiteMatcher> {
-        self.geosite_matchers
+        self.geosite
+            .data
+            .matchers
             .get(query)
-            .map(Arc::clone)
-            .unwrap_or_else(|| Arc::clone(&self.empty_geosite))
+            .map_or_else(|| Arc::clone(&self.empty_geosite), Arc::clone)
+    }
+
+    /// 返回当前已缓存的 Geosite 查询键快照。
+    pub(crate) fn cached_geosite_queries(&self) -> Vec<GeoSiteQuery> {
+        self.geosite.data.matchers.keys().cloned().collect()
+    }
+
+    /// 返回当前已缓存的 GeoIP 分组键快照。
+    pub(crate) fn cached_geoip_codes(&self) -> Vec<String> {
+        self.geoip.data.keys().cloned().collect()
     }
 
     /// 获取已编译的 GeoIP 匹配器；未加载或缺失时返回空匹配器。
     pub fn get_geoip(&self, code: &str) -> Arc<GeoIpMatcher> {
         let key = code.trim().to_ascii_lowercase();
-        self.geoip_matchers
+        self.geoip
+            .data
             .get(&key)
-            .map(Arc::clone)
-            .unwrap_or_else(|| Arc::clone(&self.empty_geoip))
+            .map_or_else(|| Arc::clone(&self.empty_geoip), Arc::clone)
     }
 }
 
@@ -480,13 +493,21 @@ fn read_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     })
 }
 
+#[expect(
+    clippy::verbose_file_reads,
+    reason = "复用同一文件句柄同时读取元数据指纹与字节内容，避免二次打开竞态"
+)]
 fn read_bytes_with_fingerprint(path: &Path) -> Result<(Option<FileFingerprint>, Vec<u8>)> {
     let mut file = fs::File::open(path)?;
     let fp = file.metadata().ok().map(|metadata| FileFingerprint {
         len: metadata.len(),
         modified: metadata.modified().ok(),
     });
-    let mut bytes = Vec::new();
+    let capacity = fp
+        .as_ref()
+        .and_then(|f| usize::try_from(f.len).ok())
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     file.read_to_end(&mut bytes)?;
     Ok((fp, bytes))
 }
@@ -716,16 +737,12 @@ fn parse_cidr_message(bytes: &[u8]) -> Result<Option<IpNet>> {
     let Some(ip_bytes) = ip_bytes else {
         return Ok(None);
     };
-    let ip = match ip_bytes.len() {
-        4 => {
-            let octets: [u8; 4] = ip_bytes.try_into().expect("长度已校验为 4 字节");
-            IpAddr::V4(Ipv4Addr::from(octets))
-        }
-        16 => {
-            let octets: [u8; 16] = ip_bytes.try_into().expect("长度已校验为 16 字节");
-            IpAddr::V6(Ipv6Addr::from(octets))
-        }
-        other => bail!("geoip CIDR 字节长度无效：{other}"),
+    let ip = if let Ok(octets) = <[u8; 4]>::try_from(ip_bytes) {
+        IpAddr::V4(Ipv4Addr::from(octets))
+    } else if let Ok(octets) = <[u8; 16]>::try_from(ip_bytes) {
+        IpAddr::V6(Ipv6Addr::from(octets))
+    } else {
+        bail!("geoip CIDR 字节长度无效：{}", ip_bytes.len());
     };
     let prefix_u8 =
         u8::try_from(prefix).map_err(|_| anyhow!("geoip CIDR 前缀超出范围：{prefix}"))?;

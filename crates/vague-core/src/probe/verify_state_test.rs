@@ -1,68 +1,14 @@
-use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::*;
-use crate::tracker::{ConnectionMeta, ConnectionTracker, InboundType, NetworkType};
 
-fn meta_with(inbound: InboundType, host: &str, outbound: &str, rule_type: &str) -> ConnectionMeta {
-    ConnectionMeta {
-        inbound_type: inbound,
-        network: NetworkType::Tcp,
-        host: host.to_owned(),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
-        destination_port: 443,
-        source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        source_port: 50000,
-        process_name: None,
-        process_path: None,
-        rule_type: rule_type.to_owned(),
-        rule_payload: String::new(),
-        outbound: outbound.to_owned(),
-    }
-}
-
-#[test]
-fn direct_conn_matcher_checks_inbound_outbound_exclusion_and_host() {
-    let domain = ProbeTarget::Domain("example.com".to_owned());
-    assert!(is_direct_conn_for_target(
-        &meta_with(InboundType::Http, "Example.COM.", "DIRECT", "MATCH"),
-        &domain
-    ));
-    assert!(!is_direct_conn_for_target(
-        &meta_with(InboundType::Internal, "example.com", "DIRECT", "MATCH"),
-        &domain
-    ));
-    assert!(!is_direct_conn_for_target(
-        &meta_with(InboundType::Tun, "example.com", "ProxyA", "MATCH"),
-        &domain
-    ));
-    assert!(!is_direct_conn_for_target(
-        &meta_with(InboundType::Tun, "example.com", "DIRECT", "TUN-EXCLUDE-PROC"),
-        &domain
-    ));
-
-    let ip = ProbeTarget::Ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
-    assert!(is_direct_conn_for_target(
-        &meta_with(InboundType::Tun, "[::ffff:93.184.216.34]", "DIRECT", "MATCH"),
-        &ip
-    ));
-    assert!(is_direct_conn_for_target(
-        &meta_with(InboundType::Tun, "", "DIRECT", "MATCH"),
-        &ip
-    ));
-    assert!(!is_direct_conn_for_target(
-        &meta_with(InboundType::Http, "other.example", "DIRECT", "MATCH"),
-        &ip
-    ));
-}
-
-fn begin_deferred(state: &mut CoordinatorState, target: &ProbeTarget) -> ProxyVerifyToken {
+fn begin_conn(state: &mut CoordinatorState, target: &ProbeTarget) -> ProxyVerifyToken {
     let (tx, _rx) = oneshot::channel();
     state
-        .begin_proxy_conn(target, None, None, None, LowSpeedStartMode::Deferred, tx)
+        .begin_proxy_conn(target, None, None, tx, Instant::now())
         .unwrap()
         .0
 }
@@ -74,18 +20,21 @@ fn first_byte_concurrent_dedup_and_pass_preserve_route() {
     let mode = VerifyMode::FirstByte {
         connect_timeout_seconds: 3,
     };
+    let now = Instant::now();
 
-    let init = state.on_probe_event(target.clone(), mode, None).unwrap();
+    let init = state.on_probe_event(target.clone(), mode, None, now).unwrap();
     assert_eq!(init.routes_to_insert, vec![target.clone()]);
-    assert!(state.on_probe_event(target.clone(), mode, None).is_none());
+    assert!(init.wake_sampler);
+    assert!(state.on_probe_event(target.clone(), mode, None, now).is_none());
 
-    let tok1 = begin_deferred(&mut state, &target);
-    let tok2 = begin_deferred(&mut state, &target);
+    let tok1 = begin_conn(&mut state, &target);
+    let tok2 = begin_conn(&mut state, &target);
     assert!(state.on_zero_byte_close(&tok1).routes_to_remove.is_empty());
     assert!(state.contains_target(&target));
 
-    let eff = state.on_first_downlink(&tok2);
-    assert_eq!(eff.verified, vec![target.clone()]);
+    let eff = state.on_first_downlink(&tok2, now);
+    assert_eq!(eff.verified_flows.len(), 1);
+    assert_eq!(eff.verified_flows[0].0, target);
     assert_eq!(eff.cancel_timers.len(), 1);
     assert!(state.contains_target(&target));
 }
@@ -97,10 +46,11 @@ fn first_byte_five_failures_trigger_auto_skip_and_cancels_do_not_count() {
     let mode = VerifyMode::FirstByte {
         connect_timeout_seconds: 3,
     };
+    let now = Instant::now();
 
     for attempt in 1..=AUTO_SKIP_FAILURE_THRESHOLD {
-        state.on_probe_event(target.clone(), mode, None).unwrap();
-        let tok = begin_deferred(&mut state, &target);
+        state.on_probe_event(target.clone(), mode, None, now).unwrap();
+        let tok = begin_conn(&mut state, &target);
         let eff = if attempt % 2 == 0 {
             state.on_first_byte_timeout(&tok)
         } else {
@@ -108,94 +58,121 @@ fn first_byte_five_failures_trigger_auto_skip_and_cancels_do_not_count() {
         };
         assert_eq!(eff.routes_to_remove, vec![target.clone()]);
         assert_eq!(
-            eff.auto_skip_targets.len(),
+            eff.auto_skip_events.len(),
             usize::from(attempt == AUTO_SKIP_FAILURE_THRESHOLD)
         );
     }
 
-    state.on_probe_event(target.clone(), mode, None).unwrap();
-    let tok = begin_deferred(&mut state, &target);
+    state.on_probe_event(target.clone(), mode, None, now).unwrap();
+    let tok = begin_conn(&mut state, &target);
     assert!(state.on_external_cancel(&tok).routes_to_remove.is_empty());
     assert_eq!(state.clear_verifying().routes_to_remove, vec![target]);
 }
 
-fn begin_tracked_deferred(
-    state: &mut CoordinatorState,
-    tracker: &ConnectionTracker,
-    target: &ProbeTarget,
-) -> (crate::tracker::ConnectionGuard, ProxyVerifyToken) {
-    let meta = meta_with(InboundType::Http, "speed.test", "__vague_probe__", "TEMP-PROBE");
-    let guard = tracker.register(meta, None);
-    let (tx, _rx) = oneshot::channel();
-    let (tok, _) = state
-        .begin_proxy_conn(
-            target,
-            Some(guard.id()),
-            Some(777),
-            Some(guard.counter()),
-            LowSpeedStartMode::Deferred,
-            tx,
-        )
+#[tokio::test(start_paused = true)]
+async fn low_speed_verify_includes_first_byte_and_early_pass() {
+    let mut state = CoordinatorState::default();
+    let target = ProbeTarget::Domain("early.test".to_owned());
+    let mode = VerifyMode::LowSpeed {
+        connect_timeout_seconds: 3,
+        window_seconds: 3,
+        proxy_threshold_bps: 100 * 1024,
+    };
+    state
+        .on_probe_event(target.clone(), mode, Some(888), Instant::now())
         .unwrap();
-    (guard, tok)
+
+    let counter = FlowTrafficCounter::new();
+    let (tx, _rx) = oneshot::channel();
+    let (tok, _, wake) = state
+        .begin_proxy_conn(&target, Some(777), Some(counter.clone()), tx, Instant::now())
+        .unwrap();
+    assert!(wake);
+
+    // 首包字节计入基线，不丢弃
+    counter.add_download(100 * 1024 * 3);
+    let downlink_eff = state.on_first_downlink(&tok, Instant::now());
+    assert!(downlink_eff.wake_sampler);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let eff = state.on_sample(Instant::now());
+    assert_eq!(eff.verified_flows, vec![(target, Some(777))]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn low_speed_idle_pool_does_not_block_concurrent_rollback() {
-    let tracker = ConnectionTracker::new();
+async fn short_conn_passes_when_fast_and_ttl_expires_without_failure_count() {
     let mut state = CoordinatorState::default();
-    let target = ProbeTarget::Domain("speed.test".to_owned());
     let mode = VerifyMode::LowSpeed {
         connect_timeout_seconds: 3,
-        window_seconds: 3,
-        proxy_threshold_bps: 100 * 1024,
+        window_seconds: 5,
+        proxy_threshold_bps: 50 * 1024,
     };
-    state.on_probe_event(target.clone(), mode, Some(777)).unwrap();
 
-    let (g1, tok1) = begin_tracked_deferred(&mut state, &tracker, &target);
-    state.begin_transfer(g1.id());
-    state.on_first_downlink(&tok1);
-    g1.add_download(1024);
-    assert!(state.on_tracker_sample(&tracker.sample_once(), Instant::now()).verified.is_empty());
-    state.end_transfer(g1.id());
+    let fast = ProbeTarget::Domain("fast-short.test".to_owned());
+    state
+        .on_probe_event(fast.clone(), mode, Some(10), Instant::now())
+        .unwrap();
+    let fast_counter = FlowTrafficCounter::new();
+    let (tx1, _rx1) = oneshot::channel();
+    let (tok1, _, _) = state
+        .begin_proxy_conn(&fast, Some(10), Some(fast_counter.clone()), tx1, Instant::now())
+        .unwrap();
+    state.on_first_downlink(&tok1, Instant::now());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    fast_counter.add_download(60 * 1024);
+    let close_eff = state.on_data_close(&tok1, Instant::now());
+    assert_eq!(close_eff.verified_flows, vec![(fast, Some(10))]);
 
-    let (_g2, tok2) = begin_tracked_deferred(&mut state, &tracker, &target);
-    let rollback = state.on_zero_byte_close(&tok2);
-    assert_eq!(rollback.routes_to_remove, vec![target]);
-    assert_eq!(rollback.rollback_events[0].1, Some(777));
-    assert_eq!(rollback.rollback_events[0].2, ProbeFailureReason::ZeroByteClose);
-    tracker.shutdown();
+    let slow_short = ProbeTarget::Domain("slow-short.test".to_owned());
+    state
+        .on_probe_event(slow_short.clone(), mode, Some(20), Instant::now())
+        .unwrap();
+    let slow_counter = FlowTrafficCounter::new();
+    let (tx2, _rx2) = oneshot::channel();
+    let (tok2, _, _) = state
+        .begin_proxy_conn(&slow_short, Some(20), Some(slow_counter.clone()), tx2, Instant::now())
+        .unwrap();
+    state.on_first_downlink(&tok2, Instant::now());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    slow_counter.add_download(1024);
+    let slow_close = state.on_data_close(&tok2, Instant::now());
+    assert!(slow_close.verified_flows.is_empty());
+    assert!(state.has_verifying_entries());
+
+    tokio::time::advance(VERIFYING_TTL).await;
+    let ttl_eff = state.on_sample(Instant::now());
+    assert_eq!(ttl_eff.routes_to_remove, vec![slow_short.clone()]);
+    assert!(ttl_eff.auto_skip_events.is_empty());
+    assert!(!state.has_verifying_entries());
+    assert!(!state.failure_counts.contains_key(&slow_short));
 }
 
 #[tokio::test(start_paused = true)]
-async fn low_speed_keepalive_reuse_passes_at_exact_1024_boundary() {
-    let tracker = ConnectionTracker::new();
+async fn circuit_breaker_opens_after_five_dial_failures_and_resets_cleanly() {
     let mut state = CoordinatorState::default();
-    let target = ProbeTarget::Domain("speed.test".to_owned());
-    let mode = VerifyMode::LowSpeed {
+    let mode = VerifyMode::FirstByte {
         connect_timeout_seconds: 3,
-        window_seconds: 3,
-        proxy_threshold_bps: 100 * 1024,
     };
-    state.on_probe_event(target.clone(), mode, Some(888)).unwrap();
 
-    let (g3, tok3) = begin_tracked_deferred(&mut state, &tracker, &target);
-    state.begin_transfer(g3.id());
-    state.on_first_downlink(&tok3);
-    state.end_transfer(g3.id());
-
-    state.begin_transfer(g3.id());
-    g3.add_download(1);
-    assert!(state.on_tracker_sample(&tracker.sample_once(), Instant::now()).verified.is_empty());
-
-    g3.add_download(100 * 1024 * 3);
-    for tick in 1..=3 {
-        tokio::time::advance(Duration::from_secs(1)).await;
-        let eff = state.on_tracker_sample(&tracker.sample_once(), Instant::now());
-        assert_eq!(eff.verified.is_empty(), tick < 3);
-        if tick == 3 {
-            assert_eq!(eff.verified_flows[0].1, Some(777));
-        }
+    for idx in 0..CIRCUIT_BREAKER_THRESHOLD {
+        let target = ProbeTarget::Domain(format!("dial-{idx}.test"));
+        state
+            .on_probe_event(target.clone(), mode, None, Instant::now())
+            .unwrap();
+        let eff = state.on_dial_failed(&target, None, Instant::now());
+        assert_eq!(eff.circuit_opened, idx + 1 == CIRCUIT_BREAKER_THRESHOLD);
     }
-    tracker.shutdown();
+
+    let blocked = ProbeTarget::Domain("blocked.test".to_owned());
+    assert!(state.on_probe_event(blocked, mode, None, Instant::now()).is_none());
+
+    tokio::time::advance(CIRCUIT_BREAKER_COOLDOWN).await;
+    let after = ProbeTarget::Domain("after.test".to_owned());
+    assert!(
+        state
+            .on_probe_event(after.clone(), mode, None, Instant::now())
+            .is_some()
+    );
+    let single_fail = state.on_dial_failed(&after, None, Instant::now());
+    assert!(!single_fail.circuit_opened);
 }

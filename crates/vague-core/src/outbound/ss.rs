@@ -89,7 +89,7 @@ impl SsOutbound {
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<TcpConnection, OutboundError> {
         let server_config = self.server_config_for_target(target_name)?;
-        let ss_target = to_ss_target(target)?;
+        let ss_target = to_ss_target(target);
         connect_tcp_with_server_config(&self.0, &server_config, ss_target, deadline, cancel)
             .await
             .map_err(OutboundError::Io)
@@ -104,10 +104,10 @@ impl SsOutbound {
     }
 }
 
-pub(crate) fn to_ss_target(target: OutboundTarget) -> io::Result<Target> {
+pub(crate) fn to_ss_target(target: OutboundTarget) -> Target {
     match target {
-        OutboundTarget::Domain { host, port } => Target::domain(host, port),
-        OutboundTarget::Ip(address) => Ok(Target::ip(address)),
+        OutboundTarget::Domain { host, port } => Target::Domain { host, port },
+        OutboundTarget::Ip(address) => Target::ip(address),
     }
 }
 

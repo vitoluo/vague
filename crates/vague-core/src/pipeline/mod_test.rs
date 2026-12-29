@@ -26,8 +26,7 @@ fn emit_tcp_fail_probe(pipeline: &CorePipeline, host: &str, source_port: u16) {
         target: ProbeTarget::Domain(host.to_owned()),
         protocol: ProbeProtocol::Tcp,
         trigger: ProbeTrigger::TcpConnectFailed,
-        inbound: InboundType::Http,
-        connection_id: None,
+        inbound: crate::routing::InboundKind::Http,
         flow_id: None,
         destination_port: 443,
         source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -37,7 +36,7 @@ fn emit_tcp_fail_probe(pipeline: &CorePipeline, host: &str, source_port: u16) {
 
 async fn assert_proxy_connect_interrupted(pipeline: &CorePipeline) {
     let (_cancel_tx, mut cancel_rx) = watch::channel(false);
-    let err = match pipeline
+    let Err(err) = pipeline
         .connect_tcp(
             &RouteAction::Proxy("GLOBAL".to_owned()),
             OutboundTarget::Ip(SocketAddr::from(([127, 0, 0, 1], 443))),
@@ -47,9 +46,8 @@ async fn assert_proxy_connect_interrupted(pipeline: &CorePipeline) {
             &mut cancel_rx,
         )
         .await
-    {
-        Ok(_) => panic!("核心不可用时必须拒绝建立 SS 连接"),
-        Err(err) => err,
+    else {
+        panic!("核心不可用时必须拒绝建立 SS 连接");
     };
     assert_eq!(err.into_io_error().kind(), io::ErrorKind::Interrupted);
 }
@@ -199,8 +197,7 @@ async fn shutdown_drains_probe_persister_before_directory_cleanup() {
         target: ProbeTarget::Domain("drain.example".to_owned()),
         protocol: ProbeProtocol::Tcp,
         trigger: ProbeTrigger::TcpConnectFailed,
-        inbound: InboundType::Http,
-        connection_id: None,
+        inbound: crate::routing::InboundKind::Http,
         flow_id: None,
         destination_port: 443,
         source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -208,12 +205,7 @@ async fn shutdown_drains_probe_persister_before_directory_cleanup() {
     });
     let token = pipeline
         .temp_probe_arc()
-        .begin_proxy_conn(
-            &ProbeTarget::Domain("drain.example".to_owned()),
-            None,
-            None,
-            crate::probe::LowSpeedStartMode::Immediate { baseline_bytes: 0 },
-        )
+        .begin_proxy_conn(&ProbeTarget::Domain("drain.example".to_owned()), None)
         .unwrap();
     pipeline.temp_probe().on_first_downlink(&token);
     pipeline.shutdown().await;
@@ -225,3 +217,55 @@ async fn shutdown_drains_probe_persister_before_directory_cleanup() {
 }
 
 fn _keep_outbound_err_imported(_: OutboundError) {}
+
+fn meta_for_probe(inbound: InboundType, host: &str, outbound: &str, rule_type: &str) -> ConnectionMeta {
+    ConnectionMeta {
+        inbound_type: inbound,
+        network: NetworkType::Tcp,
+        host: host.to_owned(),
+        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+        destination_port: 443,
+        source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        source_port: 50000,
+        process_name: None,
+        process_path: None,
+        rule_type: rule_type.to_owned(),
+        rule_payload: String::new(),
+        outbound: outbound.to_owned(),
+    }
+}
+
+#[test]
+fn direct_conn_matcher_checks_inbound_outbound_exclusion_and_host() {
+    let domain = ProbeTarget::Domain("example.com".to_owned());
+    assert!(super::is_direct_conn_for_target(
+        &meta_for_probe(InboundType::Http, "Example.COM.", "DIRECT", "MATCH"),
+        &domain
+    ));
+    assert!(!super::is_direct_conn_for_target(
+        &meta_for_probe(InboundType::Internal, "example.com", "DIRECT", "MATCH"),
+        &domain
+    ));
+    assert!(!super::is_direct_conn_for_target(
+        &meta_for_probe(InboundType::Tun, "example.com", "ProxyA", "MATCH"),
+        &domain
+    ));
+    assert!(!super::is_direct_conn_for_target(
+        &meta_for_probe(InboundType::Tun, "example.com", "DIRECT", "TUN-EXCLUDE-PROC"),
+        &domain
+    ));
+
+    let ip = ProbeTarget::Ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+    assert!(super::is_direct_conn_for_target(
+        &meta_for_probe(InboundType::Tun, "[::ffff:93.184.216.34]", "DIRECT", "MATCH"),
+        &ip
+    ));
+    assert!(super::is_direct_conn_for_target(
+        &meta_for_probe(InboundType::Tun, "", "DIRECT", "MATCH"),
+        &ip
+    ));
+    assert!(!super::is_direct_conn_for_target(
+        &meta_for_probe(InboundType::Http, "other.example", "DIRECT", "MATCH"),
+        &ip
+    ));
+}

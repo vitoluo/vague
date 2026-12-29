@@ -14,6 +14,7 @@ use super::*;
 
 struct StubResolver {
     calls: AtomicUsize,
+    hints: Mutex<Vec<Option<IpFamily>>>,
     result: Mutex<Result<Vec<IpAddr>, String>>,
 }
 
@@ -21,6 +22,7 @@ impl StubResolver {
     fn ok(ips: Vec<IpAddr>) -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
+            hints: Mutex::new(Vec::new()),
             result: Mutex::new(Ok(ips)),
         })
     }
@@ -28,6 +30,7 @@ impl StubResolver {
     fn err(message: &str) -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
+            hints: Mutex::new(Vec::new()),
             result: Mutex::new(Err(message.to_owned())),
         })
     }
@@ -35,15 +38,20 @@ impl StubResolver {
     fn call_count(&self) -> usize {
         self.calls.load(Ordering::Acquire)
     }
+
+    fn recorded_hints(&self) -> Vec<Option<IpFamily>> {
+        self.hints.lock().unwrap().clone()
+    }
 }
 
 impl DomainResolver for StubResolver {
     fn resolve(
         &self,
         _domain: &str,
-        _family_hint: Option<IpFamily>,
+        family_hint: Option<IpFamily>,
     ) -> crate::routing::ResolveFuture {
         self.calls.fetch_add(1, Ordering::AcqRel);
+        self.hints.lock().unwrap().push(family_hint);
         let outcome = self.result.lock().unwrap().clone();
         Box::pin(async move {
             match outcome {
@@ -90,10 +98,16 @@ async fn domain_resolution_prefers_filtered_resolved_ips_and_never_falls_back_to
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(Ipv6Addr::LOCALHOST),
     ]);
-    let direct = DirectOutbound::system(resolver.clone());
+    let ip_runtime = Arc::new(IpRuntimeState::with_initial(
+        true,
+        true,
+        OutboundPriority::PreferIpv4,
+    ));
+    let direct = DirectOutbound::system(resolver.clone())
+        .with_ip_context(Arc::new(FakeIpManager::default()), ip_runtime);
     let domain = OutboundTarget::domain("never-use-os-dns.invalid", 8443).unwrap();
 
-    // 预解析仅含 Fake-IP 时，必须过滤掉 Fake-IP 并回源调用内部 DomainResolver。
+    // 预解析仅含 Fake-IP 时，必须过滤掉 Fake-IP 并回源调用内部 DomainResolver（忽略域名 family_hint，按优先级排序）。
     let addrs = direct
         .resolve_target_addrs(
             &domain,
@@ -102,10 +116,16 @@ async fn domain_resolution_prefers_filtered_resolved_ips_and_never_falls_back_to
         )
         .await
         .unwrap();
-    assert_eq!(addrs, vec!["127.0.0.1:8443".parse().unwrap()]);
+    assert_eq!(
+        addrs,
+        vec![
+            "127.0.0.1:8443".parse().unwrap(),
+            "[::1]:8443".parse().unwrap(),
+        ]
+    );
     assert_eq!(resolver.call_count(), 1);
 
-    // 预解析包含有效真实 IP 时，直接消费且不再触发内部解析器。
+    // 预解析包含有效真实 IP 时，直接消费且不再触发内部解析器，按出站优先级排序。
     let addrs = direct
         .resolve_target_addrs(
             &domain,
@@ -118,7 +138,13 @@ async fn domain_resolution_prefers_filtered_resolved_ips_and_never_falls_back_to
         )
         .await
         .unwrap();
-    assert_eq!(addrs, vec!["[::1]:8443".parse().unwrap()]);
+    assert_eq!(
+        addrs,
+        vec![
+            "127.0.0.1:8443".parse().unwrap(),
+            "[::1]:8443".parse().unwrap(),
+        ]
+    );
     assert_eq!(resolver.call_count(), 1);
 }
 
@@ -250,7 +276,7 @@ async fn direct_udp_supports_lazy_bind_recv_family_check_and_close() {
         .unwrap_err();
     assert_eq!(v6_err.kind(), io::ErrorKind::InvalidInput);
 
-    udp.close().await.unwrap();
+    udp.close().unwrap();
     let closed_err = udp
         .send(OutboundTarget::Ip(echo_addr), &[], None, b"after-close")
         .await
@@ -380,7 +406,7 @@ async fn dynamic_direct_outbound_switches_with_active_route_table() {
     let response = udp.recv().await.unwrap();
     assert_eq!(response.payload.as_ref(), b"dyn-udp");
     echo_task.await.unwrap();
-    udp.close().await.unwrap();
+    udp.close().unwrap();
 }
 
 #[tokio::test]
@@ -512,4 +538,156 @@ async fn multi_ip_precedence_and_post_dns_connect_timeout_cap() {
         DirectConnectError::ConnectTimeout(_) | DirectConnectError::ConnectFailed(_)
     ));
     assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn without_ipv6_outbound_filters_domain_v6_but_keeps_literals() {
+    let resolver = StubResolver::ok(vec![
+        IpAddr::V6("2001:db8::1".parse().unwrap()),
+        IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+    ]);
+    let ip_runtime = Arc::new(IpRuntimeState::new(true));
+    let direct = DirectOutbound::system(resolver.clone())
+        .with_ip_context(Arc::new(FakeIpManager::default()), Arc::clone(&ip_runtime));
+    let domain = OutboundTarget::domain("dual.example", 443).unwrap();
+
+    // 无 IPv6 出站时，即使传入 V6 family_hint（如 TUN Fake-IPv6），仍忽略 hint 并回退 IPv4。
+    let v4_from_v6_hint = direct
+        .resolve_target_addrs(&domain, &[], Some(IpFamily::V6))
+        .await
+        .unwrap();
+    assert_eq!(v4_from_v6_hint, vec!["1.1.1.1:443".parse().unwrap()]);
+
+    // 预解析仅含 IPv6 且无 IPv6 出站时，过滤后回源解析并仅保留 IPv4。
+    let v4_from_v6_preresolved = direct
+        .resolve_target_addrs(
+            &domain,
+            &[IpAddr::V6("2001:db8::9".parse().unwrap())],
+            Some(IpFamily::V6),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v4_from_v6_preresolved, vec!["1.1.1.1:443".parse().unwrap()]);
+
+    // 未指定地址族时过滤域名 IPv6。
+    let v4_only = direct.resolve_target_addrs(&domain, &[], None).await.unwrap();
+    assert_eq!(v4_only, vec!["1.1.1.1:443".parse().unwrap()]);
+
+    assert!(resolver.recorded_hints().iter().all(Option::is_none));
+
+    // 字面量 ::1 与 link-local IPv6 保留直连。
+    let loopback: SocketAddr = "[::1]:443".parse().unwrap();
+    assert_eq!(
+        direct
+            .resolve_target_addrs(&OutboundTarget::Ip(loopback), &[], None)
+            .await
+            .unwrap(),
+        vec![loopback]
+    );
+    let link_local: SocketAddr = "[fe80::1]:443".parse().unwrap();
+    assert_eq!(
+        direct
+            .resolve_target_addrs(&OutboundTarget::Ip(link_local), &[], None)
+            .await
+            .unwrap(),
+        vec![link_local]
+    );
+
+    // 启用 IPv6 出站后，域名目标按出站优先级排序，不受入站 family_hint 锁死。
+    ip_runtime.set_ipv6_outbound_available(true);
+    ip_runtime.set_outbound_priority(OutboundPriority::PreferIpv4);
+    let v4_preferred = direct
+        .resolve_target_addrs(&domain, &[], Some(IpFamily::V6))
+        .await
+        .unwrap();
+    assert_eq!(
+        v4_preferred,
+        vec![
+            "1.1.1.1:443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+        ]
+    );
+
+    ip_runtime.set_outbound_priority(OutboundPriority::PreferIpv6);
+    let ordered = direct
+        .resolve_target_addrs(&domain, &[], Some(IpFamily::V4))
+        .await
+        .unwrap();
+    assert_eq!(
+        ordered,
+        vec![
+            "[2001:db8::1]:443".parse().unwrap(),
+            "1.1.1.1:443".parse().unwrap(),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn happy_eyeballs_delays_fallback_fast_fails_and_cancels_loser() {
+    let v4_addr: SocketAddr = "1.1.1.1:443".parse().unwrap();
+    let v6_addr: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+    let v6_started = Arc::new(AtomicUsize::new(0));
+    let v6_started_clone = Arc::clone(&v6_started);
+
+    // 首选族挂起超过 250ms 后启动备选族并由备选族获胜。
+    let winner = dial_candidate_addrs_with(
+        vec![v4_addr, v6_addr],
+        Instant::now() + Duration::from_secs(5),
+        &mut cancel_rx,
+        HAPPY_EYEBALLS_DELAY,
+        move |addr, _deadline, mut br_cancel| {
+            let v6_started_clone = Arc::clone(&v6_started_clone);
+            async move {
+                if addr.is_ipv4() {
+                    let _ = br_cancel.changed().await;
+                    Err(DirectConnectError::Cancelled(cancelled_error()))
+                } else {
+                    v6_started_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok(addr)
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(winner, v6_addr);
+    assert_eq!(v6_started.load(Ordering::SeqCst), 1);
+
+    // 首选族立即失败时不等待 250ms 即回退备选族。
+    let start = Instant::now();
+    let fast_winner = dial_candidate_addrs_with(
+        vec![v4_addr, v6_addr],
+        Instant::now() + Duration::from_secs(5),
+        &mut cancel_rx,
+        HAPPY_EYEBALLS_DELAY,
+        |addr, _deadline, _cancel| async move {
+            if addr.is_ipv4() {
+                Err(DirectConnectError::ConnectFailed(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "refused",
+                )))
+            } else {
+                Ok(addr)
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fast_winner, v6_addr);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+
+    // 外部取消立即结束。
+    let (ext_tx, mut ext_rx) = watch::channel(false);
+    ext_tx.send_replace(true);
+    let cancelled = dial_candidate_addrs_with(
+        vec![v4_addr, v6_addr],
+        Instant::now() + Duration::from_secs(5),
+        &mut ext_rx,
+        HAPPY_EYEBALLS_DELAY,
+        |addr, _deadline, _cancel| async move { Ok(addr) },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(cancelled, DirectConnectError::Cancelled(_)));
 }

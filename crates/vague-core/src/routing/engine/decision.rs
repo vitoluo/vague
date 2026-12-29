@@ -104,7 +104,7 @@ impl RoutingEngine {
             rule_type: "TEMP-PROBE".to_owned(),
             rule_payload: target.to_string(),
             outbound: group,
-            resolved_ips: ctx.resolved_ips().clone(),
+            resolved_ips: ctx.resolved_ips(),
             track_policy,
         })
     }

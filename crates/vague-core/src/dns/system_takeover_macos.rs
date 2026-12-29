@@ -10,7 +10,7 @@ impl MacosTunDnsLease {
         interface_name: String,
         interface_index: u32,
         ipv4_dns: Ipv4Addr,
-        ipv6_dns: Ipv6Addr,
+        ipv6_dns: Option<Ipv6Addr>,
     ) -> io::Result<Self> {
         let service_key = format!("State:/Network/Service/com.vito.vague.{interface_name}/DNS");
         let inner = crate::platform::dns::MacosSystemDns::install(

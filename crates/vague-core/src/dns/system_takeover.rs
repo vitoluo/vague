@@ -31,7 +31,7 @@ pub struct SystemDnsTakeover {
     #[cfg(target_os = "macos")]
     ipv4_dns: Ipv4Addr,
     #[cfg(target_os = "macos")]
-    ipv6_dns: Ipv6Addr,
+    ipv6_dns: Option<Ipv6Addr>,
 }
 
 /// 持有当前 TUN 会话的系统 DNS 接管资源。
@@ -51,11 +51,10 @@ impl SystemDnsTakeover {
         interface_index: u32,
         interface_name: &str,
         ipv4_dns: Ipv4Addr,
-        ipv6_dns: Ipv6Addr,
+        ipv6_dns: Option<Ipv6Addr>,
     ) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
         {
-            validate_macos_interface_name(interface_name)?;
             Ok(Self {
                 interface_index,
                 interface_name: interface_name.to_owned(),
@@ -134,21 +133,6 @@ impl SystemDnsTakeover {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn validate_macos_interface_name(interface_name: &str) -> io::Result<()> {
-    let suffix = interface_name
-        .strip_prefix("utun")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "macOS TUN 接口名称无效"))?;
-    if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "macOS TUN 接口名称无效",
-        ))
-    }
-}
-
 fn restore_lease(lease: &mut Option<SystemDnsLease>) -> io::Result<()> {
     let Some(current) = lease.take() else {
         return Ok(());
@@ -201,11 +185,17 @@ fn build_manager() -> io::Result<DnsManager> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn base_config(scope: DnsScope, ipv4_dns: Ipv4Addr, ipv6_dns: Ipv6Addr) -> osdns::DnsConfigBuilder {
+fn base_config(
+    scope: DnsScope,
+    ipv4_dns: Ipv4Addr,
+    ipv6_dns: Option<Ipv6Addr>,
+) -> osdns::DnsConfigBuilder {
     // .1/::1 是 TUN 本机地址；系统 DNS 指向路由进 TUN 的对端地址。
-    DnsConfig::builder(scope)
-        .nameserver(IpAddr::V4(ipv4_dns))
-        .nameserver(IpAddr::V6(ipv6_dns))
+    let builder = DnsConfig::builder(scope).nameserver(IpAddr::V4(ipv4_dns));
+    match ipv6_dns {
+        Some(v6) => builder.nameserver(IpAddr::V6(v6)),
+        None => builder,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -214,7 +204,7 @@ fn build_config(
     interface_index: u32,
     capabilities: &Capabilities,
     ipv4_dns: Ipv4Addr,
-    ipv6_dns: Ipv6Addr,
+    ipv6_dns: Option<Ipv6Addr>,
 ) -> io::Result<DnsConfig> {
     let interface_config =
         if capabilities.per_interface_dns && interface_supports_default_route(capabilities) {
@@ -264,7 +254,7 @@ fn build_config(
     }
 
     Err(unsupported_capability(
-        &capabilities.backend,
+        capabilities.backend,
         "接口默认路由 DNS 或全局 DNS",
     ))
 }
@@ -274,23 +264,13 @@ fn interface_scope(interface_index: u32) -> DnsScope {
     DnsScope::Interface(InterfaceSelector::Index(interface_index))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-fn interface_scope(_interface_index: u32) -> DnsScope {
-    DnsScope::Global
-}
-
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn interface_supports_default_route(capabilities: &Capabilities) -> bool {
     capabilities.default_route || capabilities.split_dns
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-fn interface_supports_default_route(_capabilities: &Capabilities) -> bool {
-    false
-}
-
 #[cfg(not(target_os = "macos"))]
-fn unsupported_capability(backend: &osdns::BackendKind, capability: &str) -> io::Error {
+fn unsupported_capability(backend: osdns::BackendKind, capability: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         format!("osdns 后端 {backend:?} 不支持所需的 {capability} 能力"),
@@ -307,7 +287,3 @@ fn osdns_error(context: &str, error: osdns::Error) -> io::Error {
     };
     io::Error::new(kind, format!("{context}：{error}"))
 }
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "system_takeover_test.rs"]
-mod tests;

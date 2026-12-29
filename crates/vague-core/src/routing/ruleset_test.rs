@@ -11,9 +11,8 @@ use std::{
 
 use super::*;
 use crate::routing::{
-    geodata::GeoDataStore,
     matcher::{EvalOutcome, MatchInput},
-    parser::RuleSetBehavior,
+    parser::{RuleProviderType, RuleSetBehavior, RuleSetFormat},
     resolver::{DomainResolver, IpFamily, ResolveFuture},
 };
 
@@ -133,8 +132,7 @@ async fn parses_yaml_and_text_across_all_behaviors_and_applies_no_resolve() {
     .unwrap();
     assert_eq!(parsed_classical.len(), 2);
 
-    let geodata = GeoDataStore::new(PathBuf::new(), PathBuf::new());
-    let compiled_classical = parsed_classical.compile(&geodata);
+    let compiled_classical = compile_ruleset(&parsed_classical, None);
     assert_eq!(compiled_classical.len(), 2);
 
     let dns_calls = Arc::new(AtomicUsize::new(0));
@@ -209,8 +207,7 @@ fn loads_local_ruleset_and_returns_error_on_missing_or_invalid_file() {
 async fn classical_ruleset_propagates_unavailable_process_outcome() {
     let raw = b"PROCESS-NAME,bad.exe\nDOMAIN,hit.example\n";
     let parsed = parse_ruleset_bytes(raw, RuleSetBehavior::Classical, RuleSetFormat::Text).unwrap();
-    let geodata = GeoDataStore::new(PathBuf::new(), PathBuf::new());
-    let compiled = parsed.compile(&geodata);
+    let compiled = compile_ruleset(&parsed, None);
 
     let miss_domain_no_proc = MatchInput {
         domain: Some("other.example"),
@@ -303,4 +300,51 @@ fn normalizes_lexical_paths_and_reads_parent_probe_ruleset_without_ruleset_dir()
     assert!(resolve_provider_path(&ruleset_dir, &http_parent).is_err());
 
     let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn ipcidr_ruleset_resolves_without_family_hint_for_single_family_sets() {
+    struct HintRecordingResolver {
+        hints: Arc<std::sync::Mutex<Vec<Option<IpFamily>>>>,
+        ips: Vec<IpAddr>,
+    }
+
+    impl DomainResolver for HintRecordingResolver {
+        fn resolve(&self, _domain: &str, family_hint: Option<IpFamily>) -> ResolveFuture {
+            self.hints.lock().unwrap().push(family_hint);
+            let ips = self.ips.clone();
+            Box::pin(async move { Ok(ips) })
+        }
+    }
+
+    let hints = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let v4_only = compile_ruleset(
+        &parse_ruleset_bytes(b"10.2.0.0/16\n", RuleSetBehavior::IpCidr, RuleSetFormat::Text)
+            .unwrap(),
+        None,
+    );
+    let v6_only = compile_ruleset(
+        &parse_ruleset_bytes(b"2001:db8::/32\n", RuleSetBehavior::IpCidr, RuleSetFormat::Text)
+            .unwrap(),
+        None,
+    );
+    let resolver = HintRecordingResolver {
+        hints: Arc::clone(&hints),
+        ips: vec![
+            IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)),
+            "2001:db8::1".parse().unwrap(),
+        ],
+    };
+    let input = MatchInput {
+        domain: Some("dual.example"),
+        dst_ip: None,
+        ip_family_hint: None,
+        process_name: None,
+        process_path: None,
+    };
+    let mut ctx_v4 = EvalContext::new(&input, Some(&resolver));
+    assert_eq!(v4_only.matches(&mut ctx_v4, false).await, EvalOutcome::Matched);
+    let mut ctx_v6 = EvalContext::new(&input, Some(&resolver));
+    assert_eq!(v6_only.matches(&mut ctx_v6, false).await, EvalOutcome::Matched);
+    assert_eq!(*hints.lock().unwrap(), vec![None, None]);
 }

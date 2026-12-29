@@ -7,23 +7,11 @@ fn config() -> LinuxFirewallConfig {
         chain_name: "chain".to_owned(),
         comment_prefix: "unit-test".to_owned(),
         allow_interfaces: vec!["lo".to_owned(), "tun0".to_owned()],
+        bypass_mark: Some(DNS_BYPASS_MARK),
         port: 5353,
         v4_target: "192.0.2.1".to_owned(),
-        v6_target: "2001:db8::1".to_owned(),
+        v6_target: Some("2001:db8::1".to_owned()),
     }
-}
-
-#[test]
-fn validates_parameterized_interfaces_and_targets() {
-    assert!(validate_config(&config()).is_ok());
-    for interface in ["tun*", "tun@0"] {
-        let mut invalid = config();
-        invalid.allow_interfaces = vec![interface.to_owned()];
-        assert!(validate_config(&invalid).is_err());
-    }
-    let mut invalid = config();
-    invalid.v4_target = "not-an-address".to_owned();
-    assert!(validate_config(&invalid).is_err());
 }
 
 #[test]
@@ -32,9 +20,18 @@ fn generated_rules_use_configured_names_and_port() {
     assert!(generated.contains("table"));
     assert!(generated.contains("chain"));
     assert!(generated.contains("unit-test:"));
+    assert!(generated.contains("allow-mark"));
+    assert!(generated.contains(&DNS_BYPASS_MARK.to_string()));
     assert!(generated.contains("5353"));
     assert!(generated.contains("192.0.2.1"));
     assert!(generated.contains("2001:db8::1"));
+
+    let mut v4_only_cfg = config();
+    v4_only_cfg.v6_target = None;
+    let v4_only = format!("{:?}", ruleset(&v4_only_cfg));
+    assert!(v4_only.contains("192.0.2.1"));
+    assert!(!v4_only.contains("tcp-ipv6"));
+    assert!(!v4_only.contains("udp-ipv6"));
 }
 
 #[test]

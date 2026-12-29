@@ -202,7 +202,7 @@ async fn skips_invalid_process_path_without_panicking_and_supports_regex_char_cl
     .unwrap();
     fs::write(
         &paths.rule_yaml,
-        "rule-providers:\n  RegexLogicSet:\n    type: file\n    behavior: classical\n    format: text\n    path: classical.list\nrules:\n  - PROCESS-PATH,C:,DIRECT\n  - RULE-SET,RegexLogicSet,ProxyRegex\n  - MATCH,DIRECT\n",
+        "rule-providers:\n  RegexLogicSet:\n    type: file\n    behavior: classical\n    format: text\n    path: classical.list\nrules:\n  - PROCESS-PATH,C:\\,DIRECT\n  - RULE-SET,RegexLogicSet,ProxyRegex\n  - MATCH,DIRECT\n",
     )
     .unwrap();
 
@@ -256,5 +256,48 @@ async fn missing_process_info_does_not_trigger_not_process_rules() {
         })
         .await;
     assert_eq!(known.outbound, "ProxyCombo");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn preserves_logic_rules_with_regex_char_classes_and_escapes_through_engine_load() {
+    let dir = temp_data_dir("regex_logic");
+    let paths = RoutingPaths::from_data_dir(&dir);
+    let rule_yaml = r#"
+rules:
+  - 'AND,((DOMAIN-REGEX,^foo[-(]bar\.example$),(DOMAIN-SUFFIX,example)),ProxyRegexClass'
+  - 'AND,((DOMAIN-REGEX,^alpha\(1\)\.example$),(NOT,((DOMAIN,blocked.example)))),ProxyRegexEscape'
+  - 'OR,((DOMAIN-REGEX,^foo[a)b]{1,2}\.example$),(DOMAIN,fallback.example)),ProxyRegexComma'
+  - MATCH,DIRECT
+"#;
+    fs::write(&paths.rule_yaml, rule_yaml).unwrap();
+
+    let engine = RoutingEngine::new(paths, RoutingMode::Rule, TunExclusions::default(), None);
+    assert_eq!(engine.rules_snapshot().len(), 4);
+
+    for (domain, expected) in [
+        ("foo(bar.example", "ProxyRegexClass"),
+        ("foo-bar.example", "ProxyRegexClass"),
+        ("alpha(1).example", "ProxyRegexEscape"),
+        ("foo)b.example", "ProxyRegexComma"),
+        ("fallback.example", "ProxyRegexComma"),
+        ("other.example", "DIRECT"),
+    ] {
+        let decision = engine
+            .route(&RouteRequest {
+                inbound: InboundKind::Http,
+                protocol: FlowProtocol::Tcp,
+                domain: Some(domain.to_owned()),
+                dst_ip: None,
+                dst_port: 443,
+                ip_family_hint: None,
+                process_name: None,
+                process_path: None,
+                udp_payload: None,
+            })
+            .await;
+        assert_eq!(decision.outbound, expected, "domain={domain}");
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }

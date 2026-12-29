@@ -147,7 +147,7 @@ async fn outbound_dispatches_all_route_actions_for_tcp_and_udp() {
     let mut reply = [0_u8; 4];
     stream.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"pong");
-    stream.close().await.unwrap();
+    stream.close().unwrap();
     tcp_server.await.unwrap();
 
     // 直连 UDP 经预解析 IP 直接发包，不再次调用解析器。
@@ -173,7 +173,7 @@ async fn outbound_dispatches_all_route_actions_for_tcp_and_udp() {
     assert!(udp_session.local_addr().unwrap().is_some());
     let datagram = udp_session.recv().await.unwrap();
     assert_eq!(datagram.payload.as_ref(), b"world");
-    udp_session.close().await.unwrap();
+    udp_session.close().unwrap();
     udp_task.await.unwrap();
 
     // 仅 TCP 解析调用了 1 次 DomainResolver，UDP 因命中 resolved_ips 未重复解析。

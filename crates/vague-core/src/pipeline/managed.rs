@@ -116,13 +116,19 @@ impl ManagedTcpStream {
                 .is_some_and(ConnectionGuard::is_cancelled)
     }
 
-    /// 若已追踪则显式补记下载字节数（用于分类阶段预读的服务端首包）。
+    /// 返回关联追踪器守卫记录的关闭原因（若存在）。
+    pub fn close_reason(&self) -> Option<crate::tracker::CloseReason> {
+        self.guard.as_ref().and_then(ConnectionGuard::close_reason)
+    }
+
+    /// 补记下载字节数（同时覆盖追踪计数器与轻量流级探测计数器）。
     pub fn add_download(&self, bytes: u64) {
         self.io.add_download(bytes);
+        self.io.inner().add_download(bytes);
     }
 
     /// 显式关闭底层出站流后再释放连接守卫。
-    pub async fn close_now(self) -> io::Result<()> {
+    pub fn close_now(self) -> io::Result<()> {
         let Self {
             io,
             guard,
@@ -135,7 +141,7 @@ impl ManagedTcpStream {
         if let Some(handle) = ss_close_handle {
             handle.close();
         }
-        let result = io.into_inner().into_inner().close().await;
+        let result = io.into_inner().into_inner().close();
         drop(guard);
         result
     }

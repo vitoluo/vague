@@ -44,7 +44,7 @@ fn caches_multi_user_server_configs_and_rejects_unknown_targets_without_global_f
 #[test]
 fn preserves_domain_name_address_without_local_resolution() {
     let target = OutboundTarget::domain("unresolvable.domain.invalid", 443).unwrap();
-    let ss_target = to_ss_target(target).unwrap();
+    let ss_target = to_ss_target(target);
     let encoded = ss_target.shadowsocks_address().unwrap();
     assert_eq!(
         encoded,

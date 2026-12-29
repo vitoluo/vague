@@ -64,6 +64,7 @@ impl Scope {
                 Vec::new()
             } else {
                 state.stopped = true;
+                self.stopped.send_replace(true);
                 state
                     .sessions
                     .iter()
@@ -71,19 +72,16 @@ impl Scope {
                     .collect::<Vec<_>>()
             }
         } else {
+            self.stopped.send_replace(true);
             Vec::new()
         };
-        self.stopped.send_replace(true);
         for session in sessions {
             session.stop();
         }
     }
 
     fn is_stopped(&self) -> bool {
-        match self.state.lock() {
-            Ok(state) => state.stopped,
-            Err(_) => true,
-        }
+        *self.stopped.borrow()
     }
 }
 
@@ -235,8 +233,6 @@ impl SsProxyClient {
 
 fn client_id_error(error: ClientIdError) -> io::Error {
     io::Error::other(match error {
-        ClientIdError::Exhausted => "SS客户端身份空间已耗尽",
-        ClientIdError::StateLock => "SS客户端身份状态不可用",
         ClientIdError::Cipher => "SS客户端身份加密器不可用",
         ClientIdError::Encoding => "SS客户端身份编码无效",
     })

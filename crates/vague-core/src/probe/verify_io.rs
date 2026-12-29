@@ -6,7 +6,16 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use super::detector::FlowTrafficCounter;
 use super::verify::{ProxyVerifyToken, TempProbeCoordinator};
+
+struct FlowCounterGuard(FlowTrafficCounter);
+
+impl Drop for FlowCounterGuard {
+    fn drop(&mut self) {
+        self.0.mark_closed();
+    }
+}
 
 /// 代理验证外部取消句柄（轻量化克隆，与 `ProxyVerifyIo` 内守卫解耦，消除双 Drop 冲突）。
 #[derive(Clone, Debug)]
@@ -94,22 +103,56 @@ impl Drop for ProxyVerifyGuard {
     }
 }
 
-/// 包装出站异步流并观测首包与关闭状态的透传适配器。
+/// 包装出站异步流并观测首包、轻量下行计数与关闭状态的透传适配器。
 pub struct ProxyVerifyIo<T> {
     inner: T,
     guard: Option<ProxyVerifyGuard>,
+    flow_counter: Option<FlowCounterGuard>,
 }
 
 impl<T> ProxyVerifyIo<T> {
     /// 构造未启用代理验证的纯透传包装器。
     pub fn new_untracked(inner: T) -> Self {
-        Self { inner, guard: None }
+        Self {
+            inner,
+            guard: None,
+            flow_counter: None,
+        }
+    }
+
+    /// 构造仅挂载轻量流计数器的包装器（供直连低速观察使用）。
+    pub fn new_with_counter(inner: T, counter: FlowTrafficCounter) -> Self {
+        Self {
+            inner,
+            guard: None,
+            flow_counter: Some(FlowCounterGuard(counter)),
+        }
     }
 
     pub(crate) fn with_guard(inner: T, guard: ProxyVerifyGuard) -> Self {
         Self {
             inner,
             guard: Some(guard),
+            flow_counter: None,
+        }
+    }
+
+    pub(crate) fn with_guard_and_counter(
+        inner: T,
+        guard: ProxyVerifyGuard,
+        counter: FlowTrafficCounter,
+    ) -> Self {
+        Self {
+            inner,
+            guard: Some(guard),
+            flow_counter: Some(FlowCounterGuard(counter)),
+        }
+    }
+
+    /// 补记已预读的下行字节数（保持与流级低速观察计数一致）。
+    pub fn add_download(&self, bytes: u64) {
+        if let Some(counter) = self.flow_counter.as_ref() {
+            counter.0.add_download(bytes);
         }
     }
 
@@ -123,9 +166,10 @@ impl<T> ProxyVerifyIo<T> {
         &mut self.inner
     }
 
-    /// 释放验证守卫后解包底层流（供主动关闭时调用底层关流）。
+    /// 释放验证守卫与流计数守卫后解包底层流（供主动关闭时调用底层关流）。
     pub fn into_inner(mut self) -> T {
         drop(self.guard.take());
+        drop(self.flow_counter.take());
         self.inner
     }
 }
@@ -136,9 +180,20 @@ impl<T: AsyncRead + Unpin> AsyncRead for ProxyVerifyIo<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.get_mut();
         let before = buf.filled().len();
         let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let delta = buf.filled().len().saturating_sub(before);
+            if delta > 0
+                && let Some(counter) = this.flow_counter.as_ref()
+            {
+                counter.0.add_download(delta as u64);
+            }
+        }
         if let Some(guard) = this.guard.as_mut() {
             match &poll {
                 Poll::Ready(Ok(())) => {

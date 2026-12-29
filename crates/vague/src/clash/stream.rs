@@ -1,26 +1,25 @@
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::api::{LogLine, MemorySnapshot};
+use crate::event::CoreRevision;
 
 type LogsChannel = (
     mpsc::Sender<LogUpdate>,
     std::sync::Mutex<Option<mpsc::Receiver<LogUpdate>>>,
 );
 
+const STOPPED_REVISION: CoreRevision = (0, 0);
+
 static LOGS_CHANNEL: OnceLock<LogsChannel> = OnceLock::new();
 static MEMORY_LATEST: OnceLock<RwLock<Option<MemoryUpdate>>> = OnceLock::new();
-static STREAM_TASKS: OnceLock<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+static STREAM_LIFECYCLE: OnceLock<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
     OnceLock::new();
-static STREAM_LIFECYCLE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-static STARTED: AtomicBool = AtomicBool::new(false);
-static STREAM_GENERATION: AtomicU64 = AtomicU64::new(0);
-static STREAM_CONFIG_VERSION: AtomicU64 = AtomicU64::new(0);
+static STREAM_REVISION: OnceLock<watch::Sender<CoreRevision>> = OnceLock::new();
 
 const LOG_CHANNEL_CAPACITY: usize = 64;
 const LOGS_PATH: &str = "/logs?level=debug&format=structured";
@@ -41,7 +40,7 @@ pub struct MemoryUpdate {
 }
 
 impl MemoryUpdate {
-    fn revision(&self) -> crate::event::CoreRevision {
+    fn revision(&self) -> CoreRevision {
         (self.core_generation, self.config_version)
     }
 }
@@ -50,7 +49,6 @@ impl MemoryUpdate {
 pub enum StreamError {
     Lock(&'static str),
     ReceiverTaken,
-    NotInitialized(&'static str),
     Core(String),
 }
 
@@ -59,7 +57,6 @@ impl std::fmt::Display for StreamError {
         match self {
             Self::Lock(name) => write!(formatter, "流状态锁被污染：{name}"),
             Self::ReceiverTaken => write!(formatter, "连接流接收端已被取用"),
-            Self::NotInitialized(name) => write!(formatter, "流通道未初始化：{name}"),
             Self::Core(error) => write!(formatter, "读取核心会话失败：{error}"),
         }
     }
@@ -67,26 +64,31 @@ impl std::fmt::Display for StreamError {
 
 impl std::error::Error for StreamError {}
 
+fn logs_channel() -> &'static LogsChannel {
+    LOGS_CHANNEL.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel(LOG_CHANNEL_CAPACITY);
+        (sender, std::sync::Mutex::new(Some(receiver)))
+    })
+}
+
 fn memory_latest() -> &'static RwLock<Option<MemoryUpdate>> {
     MEMORY_LATEST.get_or_init(|| RwLock::new(None))
 }
 
-fn stream_tasks() -> &'static tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> {
-    STREAM_TASKS.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
+fn stream_lifecycle() -> &'static tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> {
+    STREAM_LIFECYCLE.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
 }
 
-fn stream_lifecycle() -> &'static tokio::sync::Mutex<()> {
-    STREAM_LIFECYCLE.get_or_init(|| tokio::sync::Mutex::new(()))
+fn stream_revision_tx() -> &'static watch::Sender<CoreRevision> {
+    STREAM_REVISION.get_or_init(|| watch::channel(STOPPED_REVISION).0)
 }
 
-async fn abort_and_join_stream_tasks() {
-    let mut tasks = stream_tasks().lock().await;
+async fn abort_and_join_stream_tasks(tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
     for task in tasks.iter() {
         task.abort();
     }
-    while !tasks.is_empty() {
-        let index = tasks.len() - 1;
-        let _ = (&mut tasks[index]).await;
+    while let Some(task) = tasks.last_mut() {
+        let _ = task.await;
         tasks.pop();
     }
 }
@@ -105,35 +107,25 @@ fn update_memory(update: &MemoryUpdate) -> Result<bool, StreamError> {
     Ok(true)
 }
 
-fn stream_revision() -> crate::event::CoreRevision {
-    (
-        STREAM_GENERATION.load(Ordering::Acquire),
-        STREAM_CONFIG_VERSION.load(Ordering::Acquire),
-    )
+fn stream_revision() -> CoreRevision {
+    *stream_revision_tx().borrow()
 }
 
-fn stream_is_current(revision: crate::event::CoreRevision) -> bool {
-    super::core::is_revision_current(revision) && stream_revision() == revision
+fn stream_is_current(revision: CoreRevision) -> bool {
+    revision != STOPPED_REVISION
+        && super::core::is_revision_current(revision)
+        && stream_revision() == revision
 }
 
-fn mark_stopped(revision: crate::event::CoreRevision) {
-    if stream_is_current(revision) {
-        STARTED.store(false, Ordering::SeqCst);
-        let _ =
-            STREAM_GENERATION.compare_exchange(revision.0, 0, Ordering::AcqRel, Ordering::Acquire);
-        let _ = STREAM_CONFIG_VERSION.compare_exchange(
-            revision.1,
-            0,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-}
-
-fn ensure_senders() {
-    let _ = LOGS_CHANNEL.get_or_init(|| {
-        let (sender, receiver) = mpsc::channel(LOG_CHANNEL_CAPACITY);
-        (sender, std::sync::Mutex::new(Some(receiver)))
+fn mark_stopped(revision: CoreRevision) {
+    // 仅经 watch::Sender 无锁归零，避免在同步函数内尝试获取异步 lifecycle mutex。
+    stream_revision_tx().send_if_modified(|current| {
+        if *current == revision {
+            *current = STOPPED_REVISION;
+            true
+        } else {
+            false
+        }
     });
 }
 
@@ -153,12 +145,9 @@ fn endpoint(
     )))
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "保留流事件接口字段以对齐订阅契约与测试")]
 pub fn logs_rx() -> Result<mpsc::Receiver<LogUpdate>, StreamError> {
-    ensure_senders();
-    let (_, receiver) = LOGS_CHANNEL
-        .get()
-        .ok_or(StreamError::NotInitialized("日志"))?;
+    let (_, receiver) = logs_channel();
     receiver
         .lock()
         .map_err(|_| StreamError::Lock("日志接收端"))?
@@ -167,30 +156,29 @@ pub fn logs_rx() -> Result<mpsc::Receiver<LogUpdate>, StreamError> {
 }
 
 pub fn latest_memory() -> Result<Option<MemorySnapshot>, StreamError> {
-    let current_revision = super::core::get_controller_snapshot()
+    let Some(snapshot) = super::core::get_controller_snapshot()
         .map_err(|error| StreamError::Core(error.to_string()))?
-        .map(|snapshot| (snapshot.core_generation(), snapshot.config_version()));
+    else {
+        return Ok(None);
+    };
+    let current_revision = (snapshot.core_generation(), snapshot.config_version());
     let latest = memory_latest()
         .read()
         .map_err(|_| StreamError::Lock("最新内存快照"))?
         .as_ref()
-        .filter(|update| Some(update.revision()) == current_revision)
+        .filter(|update| update.revision() == current_revision)
         .map(|update| update.snapshot.clone());
-    Ok(current_revision
-        .filter(|revision| super::core::is_revision_current(*revision))
-        .and(latest))
+    Ok(latest)
 }
 
 async fn reset_matching(
-    should_reset_tasks: impl FnOnce(crate::event::CoreRevision) -> bool,
+    should_reset_tasks: impl FnOnce(CoreRevision) -> bool,
     should_clear_memory: impl FnOnce(&MemoryUpdate) -> bool,
 ) -> Result<(), StreamError> {
-    let _lifecycle = stream_lifecycle().lock().await;
+    let mut tasks = stream_lifecycle().lock().await;
     if should_reset_tasks(stream_revision()) {
-        STARTED.store(false, Ordering::SeqCst);
-        STREAM_GENERATION.store(0, Ordering::Release);
-        STREAM_CONFIG_VERSION.store(0, Ordering::Release);
-        abort_and_join_stream_tasks().await;
+        stream_revision_tx().send_replace(STOPPED_REVISION);
+        abort_and_join_stream_tasks(&mut tasks).await;
     }
     let mut latest = memory_latest()
         .write()
@@ -216,7 +204,7 @@ pub async fn reset_generation(generation: u64) -> Result<(), StreamError> {
 }
 
 /// 使指定配置修订的流任务失效并完成 join。
-pub async fn reset_revision(revision: crate::event::CoreRevision) {
+pub async fn reset_revision(revision: CoreRevision) {
     let _ = reset_matching(
         |current| current == revision,
         |update| update.revision() == revision,
@@ -225,34 +213,33 @@ pub async fn reset_revision(revision: crate::event::CoreRevision) {
 }
 
 /// 启动后台 Clash 数据流。核心启动后调用，不依赖页面是否打开。
+#[cfg(test)]
 pub async fn start() -> Result<(), StreamError> {
-    ensure_senders();
-    let _lifecycle = stream_lifecycle().lock().await;
-
     let Some(snapshot) = super::core::get_controller_snapshot()
         .map_err(|error| StreamError::Core(error.to_string()))?
     else {
         return Ok(());
     };
-    let revision = (snapshot.core_generation(), snapshot.config_version());
+    start_for_snapshot(snapshot).await;
+    Ok(())
+}
 
-    let logs = LOGS_CHANNEL
-        .get()
-        .ok_or(StreamError::NotInitialized("日志"))?
-        .0
-        .clone();
-
-    if STARTED.load(Ordering::Acquire) && stream_is_current(revision) {
-        return Ok(());
+/// 针对指定已发布核心快照启动后台 Clash 数据流（持锁后复检快照是否仍为当前代次与版本）。
+pub async fn start_for_snapshot(snapshot: super::core::ControllerSnapshot) {
+    let mut current = stream_lifecycle().lock().await;
+    if !snapshot.is_current() {
+        return;
     }
-    STARTED.store(false, Ordering::Release);
-    STREAM_GENERATION.store(0, Ordering::Release);
-    STREAM_CONFIG_VERSION.store(0, Ordering::Release);
-    abort_and_join_stream_tasks().await;
-    let mut current = stream_tasks().lock().await;
-    STREAM_CONFIG_VERSION.store(revision.1, Ordering::Release);
-    STREAM_GENERATION.store(revision.0, Ordering::Release);
-    let tasks = vec![
+    let revision = (snapshot.core_generation(), snapshot.config_version());
+    if stream_is_current(revision) && !current.is_empty() {
+        return;
+    }
+
+    let logs = logs_channel().0.clone();
+    stream_revision_tx().send_replace(STOPPED_REVISION);
+    abort_and_join_stream_tasks(&mut current).await;
+    stream_revision_tx().send_replace(revision);
+    *current = vec![
         crate::runtime::spawn_task(stream_loop(LOGS_PATH, revision, move |value| {
             let logs = logs.clone();
             async move {
@@ -281,14 +268,11 @@ pub async fn start() -> Result<(), StreamError> {
             }
         })),
     ];
-    *current = tasks;
-    STARTED.store(true, Ordering::Release);
-    Ok(())
 }
 
 async fn connect(
     path: &str,
-    revision: crate::event::CoreRevision,
+    revision: CoreRevision,
 ) -> Result<Option<crate::network::websocket::JsonStream>, StreamError> {
     let Some((url, authorization, snapshot)) = endpoint(path)? else {
         return Ok(None);
@@ -308,7 +292,7 @@ async fn connect(
 
 async fn stream_loop<T, F, Fut>(
     path: &'static str,
-    revision: crate::event::CoreRevision,
+    revision: CoreRevision,
     on_value: F,
 ) where
     T: DeserializeOwned + Clone + Send + 'static,
@@ -328,7 +312,7 @@ async fn stream_loop<T, F, Fut>(
                 return;
             }
         }) else {
-            if !wait_to_reconnect(path, revision).await {
+            if !wait_to_reconnect(revision).await {
                 return;
             }
             continue;
@@ -348,7 +332,7 @@ async fn stream_loop<T, F, Fut>(
                     }
                 }
                 Ok(None) => break,
-                Err(error @ crate::network::websocket::Error::Json) => {
+                Err(error @ crate::network::websocket::Error::Json(_)) => {
                     crate::log::error(format_args!("WS {path} 消息解析失败：{error}"));
                 }
                 Err(error) => {
@@ -357,41 +341,19 @@ async fn stream_loop<T, F, Fut>(
                 }
             }
         }
-        if !wait_to_reconnect(path, revision).await {
+        if !wait_to_reconnect(revision).await {
             return;
         }
     }
 }
 
-async fn wait_to_reconnect(path: &str, revision: crate::event::CoreRevision) -> bool {
+async fn wait_to_reconnect(revision: CoreRevision) -> bool {
     if !stream_is_current(revision) {
         return false;
-    }
-    match super::core::get_controller_snapshot() {
-        Ok(Some(snapshot))
-            if (snapshot.core_generation(), snapshot.config_version()) == revision => {}
-        Ok(Some(_)) => return false,
-        Ok(None) => {
-            mark_stopped(revision);
-            return false;
-        }
-        Err(error) => {
-            crate::log::error(format_args!(
-                "WS {path} 等待重连时获取核心会话失败：{error}"
-            ));
-            mark_stopped(revision);
-            return false;
-        }
     }
     tokio::time::sleep(RECONNECT_DELAY).await;
     true
 }
-
-#[cfg(feature = "integration-tests")]
-#[doc(hidden)]
-#[allow(dead_code)]
-#[path = "../../tests/support/stream_harness.rs"]
-pub mod test_harness;
 
 #[cfg(test)]
 #[path = "stream_test.rs"]

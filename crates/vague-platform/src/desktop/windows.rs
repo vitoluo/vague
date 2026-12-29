@@ -1,4 +1,4 @@
-use std::{mem::size_of, net::Ipv4Addr, ptr};
+use std::{io, mem::size_of, net::Ipv4Addr, ptr};
 
 use windows_sys::Win32::Networking::WinInet::{
     INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_PROXY_SETTINGS_CHANGED,
@@ -36,7 +36,7 @@ pub(super) fn proxy_bypass_string(bypass: &[String]) -> String {
     values.join(";")
 }
 
-pub(super) fn set_proxy_bypass(bypass: &[String]) -> Result<(), &'static str> {
+pub(super) fn set_proxy_bypass(bypass: &[String]) -> io::Result<()> {
     let flags = query_proxy_flags()?;
     if flags & PROXY_TYPE_PROXY == 0 {
         return Ok(());
@@ -70,13 +70,17 @@ pub(super) fn set_proxy_bypass(bypass: &[String]) -> Result<(), &'static str> {
         ) != 0
     };
     if !set_ok {
-        return Err("WinINet代理绕过设置失败");
+        let os_error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            os_error.kind(),
+            format!("WinINet代理绕过设置失败：{os_error}"),
+        ));
     }
 
     notify_proxy_change()
 }
 
-fn query_proxy_flags() -> Result<u32, &'static str> {
+fn query_proxy_flags() -> io::Result<u32> {
     let mut option = INTERNET_PER_CONN_OPTIONW {
         dwOption: INTERNET_PER_CONN_FLAGS,
         Value: INTERNET_PER_CONN_OPTIONW_0::default(),
@@ -99,14 +103,24 @@ fn query_proxy_flags() -> Result<u32, &'static str> {
             &mut size,
         )
     };
-    if success == 0 || list.dwOptionError != 0 {
-        return Err("WinINet代理状态读取失败");
+    if success == 0 {
+        let os_error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            os_error.kind(),
+            format!("WinINet代理状态读取失败：{os_error}"),
+        ));
+    }
+    if list.dwOptionError != 0 {
+        return Err(io::Error::other(format!(
+            "WinINet代理状态读取失败（选项索引：{}）",
+            list.dwOptionError
+        )));
     }
     // SAFETY: 查询成功且 dwOption 指定 INTERNET_PER_CONN_FLAGS，因此输出联合体当前字段为 dwValue。
     Ok(unsafe { option.Value.dwValue })
 }
 
-fn notify_proxy_change() -> Result<(), &'static str> {
+fn notify_proxy_change() -> io::Result<()> {
     // SAFETY: 此选项通知系统代理配置变化；WinINet 规定该通知不需要句柄或缓冲区。
     let changed_ok = unsafe {
         InternetSetOptionW(
@@ -116,14 +130,24 @@ fn notify_proxy_change() -> Result<(), &'static str> {
             0,
         ) != 0
     };
+    if !changed_ok {
+        let os_error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            os_error.kind(),
+            format!("WinINet代理设置变更通知失败：{os_error}"),
+        ));
+    }
     // SAFETY: 此刷新选项不需要句柄或缓冲区，调用参数符合 WinINet 接口约定。
     let refresh_ok =
         unsafe { InternetSetOptionW(ptr::null(), INTERNET_OPTION_REFRESH, ptr::null(), 0) != 0 };
-    if changed_ok && refresh_ok {
-        Ok(())
-    } else {
-        Err("WinINet代理设置刷新失败")
+    if !refresh_ok {
+        let os_error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            os_error.kind(),
+            format!("WinINet代理设置刷新失败：{os_error}"),
+        ));
     }
+    Ok(())
 }
 
 #[cfg(test)]

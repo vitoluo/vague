@@ -1,28 +1,29 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
+use arc_swap::ArcSwap;
 use dnsbox::{Class as WireClass, Message as WireMessage};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 
 use super::{
     FakeIpManager,
     cache::{self, CacheKey, DnsCache},
-    query_log::{DnsResponseSource, log_mode_outcome, log_wire_outcome},
+    query_log::{DnsResponseSource, ResponseLogMeta, log_mode_outcome, log_wire_outcome},
     response::{self, normalize_qname},
-    upstream::{DNS_REQUEST_TIMEOUT, DnsBackend, FIXED_DNS, QueryFuture, RoutedDnsBackend, exchange_udp},
+    split::{DnsSplitState, dispatch_wire_split, execute_split_query, first_question_from_message},
+    upstream::{DNS_REQUEST_TIMEOUT, DnsBackend, FIXED_DNS, RoutedDnsBackend},
 };
 #[cfg(test)]
 use super::{
     query_log::format_dns_result_log,
-    upstream::exchange_prebound_udp,
+    upstream::{QueryFuture, exchange_prebound_udp},
 };
 use crate::{
     flow_log::{current_flow_id, scope_flow_id},
     routing::{
-        ActiveRouteTable, FlowProtocol, InboundKind, RouteAction, RouteRequest, RouteTable,
-        RoutingEngine,
+        ActiveRouteTable, FlowProtocol, InboundKind, IpRuntimeState, RouteAction, RouteRequest,
+        RouteTable, RoutingEngine,
     },
-    tun_flow::TunSessionId,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,11 +33,16 @@ pub struct DnsResponse {
     latency: Duration,
     // Fake-IP查询保留真实答案，供响应日志查看。
     raw_wire: Option<Vec<u8>>,
+    log_meta: Option<ResponseLogMeta>,
 }
 
 impl DnsResponse {
     pub(super) fn log_wire(&self) -> &[u8] {
         self.raw_wire.as_deref().unwrap_or(&self.wire)
+    }
+
+    pub(super) fn log_meta(&self) -> Option<&ResponseLogMeta> {
+        self.log_meta.as_ref()
     }
 
     pub(super) fn source(&self) -> DnsResponseSource {
@@ -53,7 +59,8 @@ pub struct DnsResolver {
     fake_ips: Arc<FakeIpManager>,
     active_routes: ActiveRouteTable,
     cache: Arc<DnsCache>,
-    server: SocketAddr,
+    split_state: Arc<ArcSwap<DnsSplitState>>,
+    ip_runtime: Arc<IpRuntimeState>,
 }
 
 impl DnsResolver {
@@ -87,6 +94,17 @@ impl DnsResolver {
         Self::with_active_routes_and_server(fake_ips, active_routes, cache, FIXED_DNS)
     }
 
+    /// 配置动态原始路由表、共享 DNS 缓存与 IPv6 运行态。
+    pub(crate) fn with_active_route_table_and_runtime(
+        fake_ips: Arc<FakeIpManager>,
+        active_routes: ActiveRouteTable,
+        cache: Arc<DnsCache>,
+        ip_runtime: Arc<IpRuntimeState>,
+    ) -> Self {
+        Self::with_active_routes_and_server(fake_ips, active_routes, cache, FIXED_DNS)
+            .with_ip_runtime(ip_runtime)
+    }
+
     fn with_active_routes_and_server(
         fake_ips: Arc<FakeIpManager>,
         active_routes: ActiveRouteTable,
@@ -101,8 +119,22 @@ impl DnsResolver {
             fake_ips,
             active_routes,
             cache,
-            server,
+            split_state: Arc::new(ArcSwap::from_pointee(DnsSplitState::single_server(server))),
+            ip_runtime: Arc::new(IpRuntimeState::default()),
         }
+    }
+
+    pub(crate) fn with_ip_runtime(mut self, ip_runtime: Arc<IpRuntimeState>) -> Self {
+        self.ip_runtime = ip_runtime;
+        self
+    }
+
+    pub(crate) fn fake_ips(&self) -> &Arc<FakeIpManager> {
+        &self.fake_ips
+    }
+
+    pub(crate) fn ip_runtime(&self) -> &Arc<IpRuntimeState> {
+        &self.ip_runtime
     }
 
     #[cfg(test)]
@@ -115,6 +147,17 @@ impl DnsResolver {
         )
     }
 
+    /// 原子替换 DNS 分流状态并清空缓存（先更新 split_state，再锁内清缓存并递增 epoch）。
+    pub(crate) fn replace_split_state(&self, next: DnsSplitState) {
+        self.split_state.store(Arc::new(next));
+        self.cache.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn split_state(&self) -> Arc<DnsSplitState> {
+        self.split_state.load_full()
+    }
+
     pub async fn query(&self, qname: &str, qtype: u16) -> Result<DnsResponse> {
         self.query_mode(qname, qtype, true).await
     }
@@ -124,14 +167,14 @@ impl DnsResolver {
         self.query_mode(qname, qtype, false).await
     }
 
-    /// 返回所属TUN流的真实DNS结果，不生成Fake-IP。
-    pub async fn query_real_for_session(
+    /// 返回所属流的真实DNS结果，不生成Fake-IP。
+    pub async fn query_real_for_flow(
         &self,
         qname: &str,
         qtype: u16,
-        session: TunSessionId,
+        flow_id: u64,
     ) -> Result<DnsResponse> {
-        scope_flow_id(session.get(), self.query_real(qname, qtype)).await
+        scope_flow_id(flow_id, self.query_real(qname, qtype)).await
     }
 
     /// A/AAAA查询使用Fake-IP；代理或拦截域名的HTTPS/SVCB本地返回NODATA，直连域名透传上游。
@@ -155,34 +198,34 @@ impl DnsResolver {
             .await
     }
 
-    /// 处理所属TUN流的DNS查询；DNS事务不单独建立会话。
-    pub async fn query_wire_for_session(
+    /// 处理所属流的DNS查询；DNS事务不单独建立连接追踪。
+    pub async fn query_wire_for_flow(
         &self,
         request_wire: &[u8],
-        session: TunSessionId,
+        flow_id: u64,
     ) -> Result<DnsResponse> {
-        self.query_wire_default(request_wire, true, Some(session), None)
+        self.query_wire_default(request_wire, true, Some(flow_id), None)
             .await
     }
 
-    /// 处理所属TUN流的DNS查询，并依据路由表直连预判决定 SVCB/HTTPS 是否透传上游。
-    pub async fn query_wire_for_session_with_routing(
+    /// 处理所属流的DNS查询，并依据路由表直连预判决定 SVCB/HTTPS 是否透传上游。
+    pub async fn query_wire_for_flow_with_routing(
         &self,
         request_wire: &[u8],
-        session: TunSessionId,
+        flow_id: u64,
         routing: Option<&RoutingEngine>,
     ) -> Result<DnsResponse> {
-        self.query_wire_default(request_wire, true, Some(session), routing)
+        self.query_wire_default(request_wire, true, Some(flow_id), routing)
             .await
     }
 
-    /// 处理所属TUN流的真实DNS查询，不生成Fake-IP。
-    pub async fn query_wire_real_for_session(
+    /// 处理所属流的真实DNS查询，不生成Fake-IP。
+    pub async fn query_wire_real_for_flow(
         &self,
         request_wire: &[u8],
-        session: TunSessionId,
+        flow_id: u64,
     ) -> Result<DnsResponse> {
-        self.query_wire_default(request_wire, false, Some(session), None)
+        self.query_wire_default(request_wire, false, Some(flow_id), None)
             .await
     }
 
@@ -190,82 +233,136 @@ impl DnsResolver {
         &self,
         request_wire: &[u8],
         fake_ip: bool,
-        session: Option<TunSessionId>,
+        flow_id: Option<u64>,
         routing: Option<&RoutingEngine>,
     ) -> Result<DnsResponse> {
-        let route_table = self.active_routes.load();
-        let server = self.server;
-        self.query_wire_with(
+        let active_routes = self.active_routes.clone();
+        let split = self.split_state.load_full();
+        let ipv6_outbound_available = self.ip_runtime.ipv6_outbound_available();
+        self.query_wire_with_question(
             request_wire,
             fake_ip,
-            move |request_wire, deadline| {
-                Box::pin(
-                    async move { exchange_udp(route_table, server, &request_wire, deadline).await },
-                )
+            false,
+            move |request_wire, question, deadline| {
+                Box::pin(async move {
+                    dispatch_wire_split(
+                        &active_routes,
+                        &split,
+                        request_wire,
+                        question,
+                        deadline,
+                        ipv6_outbound_available,
+                    )
+                    .await
+                })
             },
-            session,
+            flow_id,
             routing,
         )
         .await
     }
 
+    #[cfg(test)]
     async fn query_wire_with<F>(
         &self,
         request_wire: &[u8],
         fake_ip: bool,
         make_fixed: F,
-        session: Option<TunSessionId>,
+        flow_id: Option<u64>,
         routing: Option<&RoutingEngine>,
     ) -> Result<DnsResponse>
     where
         F: FnOnce(Vec<u8>, Instant) -> QueryFuture,
     {
-        let flow_id = session.map(TunSessionId::get).or_else(current_flow_id);
+        self.query_wire_with_question(
+            request_wire,
+            fake_ip,
+            true,
+            move |wire, _question, deadline| make_fixed(wire, deadline),
+            flow_id,
+            routing,
+        )
+        .await
+    }
+
+    async fn query_wire_with_question<F>(
+        &self,
+        request_wire: &[u8],
+        fake_ip: bool,
+        validate_response: bool,
+        make_fixed: F,
+        flow_id: Option<u64>,
+        routing: Option<&RoutingEngine>,
+    ) -> Result<DnsResponse>
+    where
+        F: FnOnce(Vec<u8>, Option<(String, u16)>, Instant) -> super::upstream::QueryFuture,
+    {
+        let flow_id = flow_id.or_else(current_flow_id);
         let started = Instant::now();
-        let fut = self.query_wire_with_inner(request_wire, fake_ip, make_fixed, routing);
-        let result = match flow_id {
-            Some(id) => scope_flow_id(id, fut).await,
-            None => fut.await,
+        let parsed_request = WireMessage::parse_validated(request_wire);
+        let result = match &parsed_request {
+            Ok(request) => {
+                let fut = self.query_wire_with_inner(
+                    request_wire,
+                    request,
+                    fake_ip,
+                    validate_response,
+                    make_fixed,
+                    routing,
+                );
+                match flow_id {
+                    Some(id) => scope_flow_id(id, fut).await,
+                    None => fut.await,
+                }
+            }
+            Err(error) => Err(anyhow!("{error}")),
         };
-        log_wire_outcome(flow_id, session, request_wire, started.elapsed(), &result);
+        log_wire_outcome(
+            flow_id,
+            parsed_request.as_ref().ok(),
+            started.elapsed(),
+            &result,
+        );
         result
     }
 
     async fn query_wire_with_inner<F>(
         &self,
         request_wire: &[u8],
+        request: &WireMessage<'_>,
         fake_ip: bool,
+        validate_response: bool,
         make_fixed: F,
         routing: Option<&RoutingEngine>,
     ) -> Result<DnsResponse>
     where
-        F: FnOnce(Vec<u8>, Instant) -> QueryFuture,
+        F: FnOnce(Vec<u8>, Option<(String, u16)>, Instant) -> super::upstream::QueryFuture,
     {
-        let request = WireMessage::parse_validated(request_wire)?;
         if request.flags().qr() {
             bail!("DNS请求报文已设置响应标志");
         }
 
-        if has_query_type(&request, &[64, 65])? {
-            let passthrough = !fake_ip || is_direct_svcb_https(&request, routing).await?;
+        if has_query_type(request, &[64, 65])? {
+            let passthrough = !fake_ip || is_direct_svcb_https(request, routing).await?;
             if !passthrough {
                 let started = Instant::now();
                 return Ok(DnsResponse {
-                    wire: response::local_nodata_for_request(request_wire)?,
+                    wire: response::local_nodata_for_request(request)?,
                     source: DnsResponseSource::Local,
                     latency: started.elapsed(),
                     raw_wire: None,
+                    log_meta: None,
                 });
             }
-            if let Some((qname, qtype)) = simple_question(&request, &[64, 65])? {
+            if let Some((qname, qtype)) = simple_question(request, &[64, 65])? {
                 return self
-                    .query_mode_with(&qname, qtype, false, Some(&request))
+                    .query_mode_with(&qname, qtype, false, Some(request))
                     .await;
             }
-        } else if has_query_type(&request, &[1, 28])? {
-            if let Some((qname, qtype)) = simple_question(&request, &[1, 28])? {
+        } else if has_query_type(request, &[1, 28])? {
+            if let Some((qname, qtype)) = simple_question(request, &[1, 28])? {
                 return self
-                    .query_mode_with(&qname, qtype, fake_ip, Some(&request))
+                    .query_mode_with(&qname, qtype, fake_ip, Some(request))
                     .await;
             }
             if fake_ip {
@@ -273,21 +370,20 @@ impl DnsResolver {
             }
         }
 
-        for question in request.questions() {
-            let _ = question?;
-        }
-
+        let question = first_question_from_message(request)?;
         let request_wire = request_wire.to_vec();
         let deadline = Instant::now() + DNS_REQUEST_TIMEOUT;
-        let fixed = make_fixed(request_wire.clone(), deadline);
         let started = Instant::now();
-        let wire = timeout_at(deadline, fixed).await.context("DNS查询超时")??;
-        response::validate_wire_response(&wire, &request_wire, true)?;
+        let (winner_server, wire) = make_fixed(request_wire.clone(), question, deadline).await?;
+        if validate_response {
+            response::validate_wire_response(&wire, &request_wire, true)?;
+        }
         Ok(DnsResponse {
             wire,
-            source: DnsResponseSource::Upstream(self.server),
+            source: DnsResponseSource::Upstream(winner_server),
             latency: started.elapsed(),
             raw_wire: None,
+            log_meta: None,
         })
     }
 
@@ -333,58 +429,81 @@ impl DnsResolver {
                 source: DnsResponseSource::Local,
                 latency: started.elapsed(),
                 raw_wire: None,
+                log_meta: None,
             });
         }
 
+        // 先读取缓存代次再加载分流快照，确保重载后不会出现新 epoch 配旧快照的回填竞态。
+        let cache_epoch = self.cache.epoch();
+        let split = self.split_state.load_full();
+
         let keep_raw = fake_ip && client_request.is_some();
         if let Some((wire, age)) = self.cache.get(&key, Instant::now()) {
-            let output = response::build_response(
-                &wire,
-                &qname,
-                qtype,
-                age,
-                fake_ip.then_some(&self.fake_ips),
-                client_request,
-            )?;
+            let (output, log_meta) = if !fake_ip && age.is_zero() && client_request.is_none() {
+                (wire.clone(), None)
+            } else {
+                let message = WireMessage::parse_validated(&wire)?;
+                let meta = ResponseLogMeta::from_message(&message);
+                let out = response::build_response_from_message(
+                    &message,
+                    &qname,
+                    qtype,
+                    age,
+                    fake_ip.then_some(&self.fake_ips),
+                    client_request,
+                )?;
+                (out, meta)
+            };
             return Ok(DnsResponse {
                 wire: output,
                 source: DnsResponseSource::Cache,
                 latency: started.elapsed(),
                 raw_wire: keep_raw.then_some(wire),
+                log_meta,
             });
         }
 
         let deadline = Instant::now() + DNS_REQUEST_TIMEOUT;
-        let wire = timeout_at(deadline, self.fixed_dns_future(&qname, qtype, deadline))
-            .await
-            .context("DNS查询超时")??;
-        let cached_at = Instant::now();
-        let ttl = cache::response_ttl(&wire);
-        let output = response::build_response(
-            &wire,
+        let (winner_server, wire) = execute_split_query(
+            &self.backend,
+            &split,
             &qname,
             qtype,
-            Duration::ZERO,
-            fake_ip.then_some(&self.fake_ips),
-            client_request,
-        )?;
+            deadline,
+            self.ip_runtime.ipv6_outbound_available(),
+        )
+        .await?;
+        let cached_at = Instant::now();
+        let message = WireMessage::parse_validated(&wire)?;
+        let ttl = cache::response_ttl_from_message(&message);
+        let log_meta = ResponseLogMeta::from_message(&message);
+        let output = if !fake_ip && client_request.is_none() {
+            wire.clone()
+        } else {
+            response::build_response_from_message(
+                &message,
+                &qname,
+                qtype,
+                Duration::ZERO,
+                fake_ip.then_some(&self.fake_ips),
+                client_request,
+            )?
+        };
         let raw_wire = if let Some(ttl) = ttl {
             let raw = keep_raw.then(|| wire.clone());
-            self.cache.insert(key, wire, cached_at, ttl);
+            self.cache
+                .insert_if_epoch(cache_epoch, key, wire, cached_at, ttl);
             raw
         } else {
             keep_raw.then_some(wire)
         };
         Ok(DnsResponse {
             wire: output,
-            source: DnsResponseSource::Upstream(self.server),
+            source: DnsResponseSource::Upstream(winner_server),
             latency: started.elapsed(),
             raw_wire,
+            log_meta,
         })
-    }
-
-    fn fixed_dns_future(&self, qname: &str, qtype: u16, deadline: Instant) -> QueryFuture {
-        self.backend.query(qname.to_owned(), qtype, deadline)
     }
 }
 

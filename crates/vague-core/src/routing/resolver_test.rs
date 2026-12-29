@@ -73,22 +73,28 @@ async fn family_hint_queries_only_requested_record_type() {
                 match qtype {
                     1 => {
                         a_counter.fetch_add(1, Ordering::SeqCst);
-                        Ok(build_dns_reply(
-                            &qname,
-                            qtype,
-                            Rcode::NOERROR,
-                            &[Ipv4Addr::new(1, 1, 1, 1)],
-                            &[],
+                        Ok((
+                            "1.1.1.1:53".parse().unwrap(),
+                            build_dns_reply(
+                                &qname,
+                                qtype,
+                                Rcode::NOERROR,
+                                &[Ipv4Addr::new(1, 1, 1, 1)],
+                                &[],
+                            ),
                         ))
                     }
                     28 => {
                         aaaa_counter.fetch_add(1, Ordering::SeqCst);
-                        Ok(build_dns_reply(
-                            &qname,
-                            qtype,
-                            Rcode::NOERROR,
-                            &[],
-                            &["2606:4700:4700::1111".parse().unwrap()],
+                        Ok((
+                            "1.1.1.1:53".parse().unwrap(),
+                            build_dns_reply(
+                                &qname,
+                                qtype,
+                                Rcode::NOERROR,
+                                &[],
+                                &["2606:4700:4700::1111".parse().unwrap()],
+                            ),
                         ))
                     }
                     _ => bail!("不支持的查询类型"),
@@ -120,9 +126,13 @@ async fn family_hint_queries_only_requested_record_type() {
 
 #[tokio::test]
 async fn dual_stack_merges_and_dedups_and_tolerates_single_family_failure() {
-    let dns = Arc::new(resolver_with_backend(
-        Arc::new(FakeIpManager::default()),
-        move |qname, qtype| {
+    let ip_runtime = Arc::new(crate::routing::IpRuntimeState::with_initial(
+        true,
+        true,
+        OutboundPriority::PreferIpv4,
+    ));
+    let dns = Arc::new(
+        resolver_with_backend(Arc::new(FakeIpManager::default()), move |qname, qtype| {
             Box::pin(async move {
                 if qname.starts_with("v4only.") && qtype == 28 {
                     bail!("AAAA 上游失败");
@@ -130,19 +140,23 @@ async fn dual_stack_merges_and_dedups_and_tolerates_single_family_failure() {
                 if qname.starts_with("bothfail.") {
                     bail!("上游不可达");
                 }
-                Ok(build_dns_reply(
-                    &qname,
-                    qtype,
-                    Rcode::NOERROR,
-                    &[
-                        Ipv4Addr::new(93, 184, 216, 34),
-                        Ipv4Addr::new(93, 184, 216, 34),
-                    ],
-                    &["2001:db8::1".parse().unwrap()],
+                Ok((
+                    "1.1.1.1:53".parse().unwrap(),
+                    build_dns_reply(
+                        &qname,
+                        qtype,
+                        Rcode::NOERROR,
+                        &[
+                            Ipv4Addr::new(93, 184, 216, 34),
+                            Ipv4Addr::new(93, 184, 216, 34),
+                        ],
+                        &["2001:db8::1".parse().unwrap()],
+                    ),
                 ))
             }) as QueryFuture
-        },
-    ));
+        })
+        .with_ip_runtime(Arc::clone(&ip_runtime)),
+    );
     let resolver = CoreDnsDomainResolver::new(dns);
 
     let both = resolver.resolve("dual.example", None).await.unwrap();
@@ -154,6 +168,16 @@ async fn dual_stack_merges_and_dedups_and_tolerates_single_family_failure() {
         ]
     );
 
+    ip_runtime.set_outbound_priority(OutboundPriority::PreferIpv6);
+    let both_v6_first = resolver.resolve("dual-v6.example", None).await.unwrap();
+    assert_eq!(
+        both_v6_first,
+        vec![
+            IpAddr::V6("2001:db8::1".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        ]
+    );
+
     let partial = resolver.resolve("v4only.example", None).await.unwrap();
     assert_eq!(partial, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
 
@@ -162,30 +186,41 @@ async fn dual_stack_merges_and_dedups_and_tolerates_single_family_failure() {
 
 #[tokio::test]
 async fn filters_fake_ip_pool_addresses_and_rejects_non_noerror() {
-    let dns = Arc::new(resolver_with_backend(
-        Arc::new(FakeIpManager::default()),
-        move |qname, qtype| {
+    let ip_runtime = Arc::new(crate::routing::IpRuntimeState::with_initial(
+        true,
+        true,
+        OutboundPriority::PreferIpv4,
+    ));
+    let dns = Arc::new(
+        resolver_with_backend(Arc::new(FakeIpManager::default()), move |qname, qtype| {
             Box::pin(async move {
                 if qname.starts_with("nx.") {
-                    return Ok(build_dns_reply(&qname, qtype, Rcode::NXDOMAIN, &[], &[]));
+                    return Ok((
+                        "1.1.1.1:53".parse().unwrap(),
+                        build_dns_reply(&qname, qtype, Rcode::NXDOMAIN, &[], &[]),
+                    ));
                 }
-                Ok(build_dns_reply(
-                    &qname,
-                    qtype,
-                    Rcode::NOERROR,
-                    &[
-                        Ipv4Addr::new(198, 18, 0, 10),
-                        Ipv4Addr::new(198, 19, 255, 254),
-                        Ipv4Addr::new(8, 8, 8, 8),
-                    ],
-                    &[
-                        "2001:2::a".parse().unwrap(),
-                        "2001:4860:4860::8888".parse().unwrap(),
-                    ],
+                Ok((
+                    "1.1.1.1:53".parse().unwrap(),
+                    build_dns_reply(
+                        &qname,
+                        qtype,
+                        Rcode::NOERROR,
+                        &[
+                            Ipv4Addr::new(198, 18, 0, 10),
+                            Ipv4Addr::new(198, 19, 255, 254),
+                            Ipv4Addr::new(8, 8, 8, 8),
+                        ],
+                        &[
+                            "2001:2::a".parse().unwrap(),
+                            "2001:4860:4860::8888".parse().unwrap(),
+                        ],
+                    ),
                 ))
             }) as QueryFuture
-        },
-    ));
+        })
+        .with_ip_runtime(ip_runtime),
+    );
     let resolver = CoreDnsDomainResolver::new(dns);
 
     let filtered = resolver.resolve("mixed.example", None).await.unwrap();
@@ -203,4 +238,35 @@ async fn filters_fake_ip_pool_addresses_and_rejects_non_noerror() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn without_ipv6_outbound_default_resolve_skips_aaaa() {
+    let aaaa_calls = Arc::new(AtomicUsize::new(0));
+    let aaaa_counter = Arc::clone(&aaaa_calls);
+    let dns = Arc::new(
+        resolver_with_backend(Arc::new(FakeIpManager::default()), move |qname, qtype| {
+            let aaaa_counter = Arc::clone(&aaaa_counter);
+            Box::pin(async move {
+                if qtype == 28 {
+                    aaaa_counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok((
+                    "1.1.1.1:53".parse().unwrap(),
+                    build_dns_reply(
+                        &qname,
+                        qtype,
+                        Rcode::NOERROR,
+                        &[Ipv4Addr::new(1, 1, 1, 1)],
+                        &[],
+                    ),
+                ))
+            }) as QueryFuture
+        })
+        .with_ip_runtime(Arc::new(crate::routing::IpRuntimeState::new(true))),
+    );
+    let resolver = CoreDnsDomainResolver::new(dns);
+    let resolved = resolver.resolve("v4-only.example", None).await.unwrap();
+    assert_eq!(resolved, vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+    assert_eq!(aaaa_calls.load(Ordering::SeqCst), 0);
 }

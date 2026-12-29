@@ -31,24 +31,27 @@ fn bind_udp_socket(endpoint: SocketAddr) -> io::Result<UdpSocket> {
         socket2::Domain::IPV6
     };
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
-    ensure_min_udp_send_buffer(socket2::SockRef::from(&socket))?;
+    ensure_min_udp_send_buffer(socket2::SockRef::from(&socket));
     socket.bind(&socket2::SockAddr::from(SocketAddr::new(endpoint.ip(), 0)))?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())
 }
 
-fn ensure_min_udp_send_buffer(socket: socket2::SockRef<'_>) -> io::Result<()> {
-    ensure_min_udp_send_buffer_inner(socket)
-}
-
-fn ensure_min_udp_send_buffer_inner(socket: socket2::SockRef<'_>) -> io::Result<()> {
-    if socket.send_buffer_size()? < UDP_SEND_BUFFER_BYTES {
-        socket.set_send_buffer_size(UDP_SEND_BUFFER_BYTES)?;
-        if socket.send_buffer_size()? < UDP_SEND_BUFFER_BYTES {
-            return Err(io::Error::other("UDP发送缓冲区未达到要求大小"));
+fn ensure_min_udp_send_buffer(socket: socket2::SockRef<'_>) {
+    let current = match socket.send_buffer_size() {
+        Ok(size) => size,
+        Err(error) => {
+            crate::log::warning(format_args!("读取 UDP 发送缓冲区大小失败：{error}"));
+            return;
         }
+    };
+    if current < UDP_SEND_BUFFER_BYTES
+        && let Err(error) = socket.set_send_buffer_size(UDP_SEND_BUFFER_BYTES)
+    {
+        crate::log::warning(format_args!(
+            "设置 UDP 发送缓冲区至 {UDP_SEND_BUFFER_BYTES} 失败（当前 {current}）：{error}"
+        ));
     }
-    Ok(())
 }
 
 /// SS代理返回的数据报来源及载荷。
@@ -121,7 +124,6 @@ enum UdpCloseReason {
     Open,
     Stopped,
     Idle,
-    PacketIdExhausted,
 }
 
 impl UdpCloseReason {
@@ -130,36 +132,8 @@ impl UdpCloseReason {
             Self::Open => (io::ErrorKind::NotConnected, "UDP物理关联已关闭"),
             Self::Stopped => (io::ErrorKind::Interrupted, "SS转发会话已停止"),
             Self::Idle => (io::ErrorKind::TimedOut, "UDP物理关联空闲超时"),
-            Self::PacketIdExhausted => (io::ErrorKind::Interrupted, "UDP身份包序号已耗尽"),
         };
         io::Error::new(kind, message)
-    }
-}
-
-struct PacketSequence {
-    next: u64,
-    exhausted: bool,
-}
-
-impl PacketSequence {
-    fn new() -> Self {
-        Self {
-            next: 0,
-            exhausted: false,
-        }
-    }
-
-    fn take(&mut self) -> Option<u64> {
-        if self.exhausted {
-            return None;
-        }
-        let packet_id = self.next;
-        if packet_id == u64::MAX {
-            self.exhausted = true;
-        } else {
-            self.next += 1;
-        }
-        Some(packet_id)
     }
 }
 
@@ -168,7 +142,7 @@ struct UdpSession {
     endpoint: SocketAddr,
     local_addr: SocketAddr,
     proxy: Mutex<Option<Arc<ProxySocket<PhysicalDatagramSocket>>>>,
-    sequence: AsyncMutex<PacketSequence>,
+    next_packet_id: AtomicU64,
     receive_buffer: AsyncMutex<Vec<u8>>,
     replay: Mutex<ServerReplay>,
     client_session_id: u64,
@@ -185,14 +159,14 @@ impl UdpSession {
         }
         self.proxy
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
     }
 
     fn proxy(&self) -> io::Result<Arc<ProxySocket<PhysicalDatagramSocket>>> {
         self.proxy
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .cloned()
             .ok_or_else(|| self.close_receiver.borrow().error())
@@ -244,9 +218,6 @@ pub(crate) async fn open_udp_with_server_config(
     client: &SsProxyClient,
     server_config: &shadowsocks::config::ServerConfig,
 ) -> io::Result<UdpAssociation> {
-    if client.is_stopped() {
-        return Err(UdpCloseReason::Stopped.error());
-    }
     let endpoint = client.config().endpoint();
     if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
         return Err(io::Error::new(
@@ -271,7 +242,7 @@ pub(crate) async fn open_udp_with_server_config(
         endpoint,
         local_addr,
         proxy: Mutex::new(Some(proxy)),
-        sequence: AsyncMutex::new(PacketSequence::new()),
+        next_packet_id: AtomicU64::new(0),
         receive_buffer: AsyncMutex::new(vec![0_u8; UDP_SCRATCH_BYTES]),
         replay: Mutex::new(ServerReplay::new()),
         client_session_id,
@@ -303,10 +274,7 @@ impl UdpAssociation {
         self.session.ensure_open()?;
         let target = target.shadowsocks_address()?;
         let proxy = self.session.proxy()?;
-        let mut sequence = self.session.sequence.lock().await;
-        let packet_id = sequence
-            .take()
-            .ok_or_else(|| UdpCloseReason::PacketIdExhausted.error())?;
+        let packet_id = self.session.next_packet_id.fetch_add(1, Ordering::Relaxed);
         let mut control = UdpSocketControlData::default();
         control.client_session_id = self.session.client_session_id;
         control.server_session_id = 0;
@@ -314,12 +282,6 @@ impl UdpAssociation {
         control.user = None;
         let mut client_stop = self.session.client.stopped();
         let mut close_rx = self.session.close_receiver.clone();
-        if *client_stop.borrow() {
-            return Err(UdpCloseReason::Stopped.error());
-        }
-        if *close_rx.borrow() != UdpCloseReason::Open {
-            return Err(close_rx.borrow().error());
-        }
         let deadline = self.session.idle_deadline();
         let result = tokio::select! {
             biased;
@@ -334,12 +296,6 @@ impl UdpAssociation {
             )) => result,
         }
         .map_err(proxy_socket_error)?;
-        if result != payload.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "SS UDP数据报发送长度不完整",
-            ));
-        }
         self.session.update_activity(Instant::now());
         Ok(result)
     }
@@ -349,23 +305,15 @@ impl UdpAssociation {
         self.session.ensure_open()?;
         let mut client_stop = self.session.client.stopped();
         let mut close_rx = self.session.close_receiver.clone();
-        if *client_stop.borrow() {
-            return Err(UdpCloseReason::Stopped.error());
-        }
-        if *close_rx.borrow() != UdpCloseReason::Open {
-            return Err(close_rx.borrow().error());
-        }
         let mut scratch = tokio::select! {
             biased;
             _ = client_stop.changed() => return Err(UdpCloseReason::Stopped.error()),
             _ = close_rx.changed() => return Err(close_rx.borrow().error()),
             receive = self.session.receive_buffer.lock() => receive,
         };
-        self.session.ensure_open()?;
         let proxy = self.session.proxy()?;
 
         loop {
-            self.session.ensure_open()?;
             let deadline = self.session.idle_deadline();
             let mut buffer = ReadBuf::new(&mut scratch);
             let received = tokio::select! {
@@ -396,16 +344,17 @@ impl UdpAssociation {
                     .session
                     .replay
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
                 Instant::now(),
             ) {
                 continue;
             }
             let source = target_from_address(source)?;
-            let payload = buffer
-                .filled()
-                .get(..payload_len)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "SS UDP响应长度无效"))?;
+            #[allow(
+                clippy::indexing_slicing,
+                reason = "poll_recv_from_with_ctrl 保证 payload_len <= filled.len()"
+            )]
+            let payload = &buffer.filled()[..payload_len];
             self.session.update_activity(Instant::now());
             return Ok(ReceivedDatagram {
                 source,
@@ -420,7 +369,7 @@ impl UdpAssociation {
     }
 
     /// 停止关联收发并立即返回，不等待已开始的操作退出。
-    pub async fn close(&self) -> io::Result<()> {
+    pub fn close(&self) -> io::Result<()> {
         self.stop();
         Ok(())
     }
@@ -460,7 +409,7 @@ fn target_from_address(address: Address) -> io::Result<Target> {
 fn proxy_socket_error(error: ProxySocketError) -> io::Error {
     match error {
         ProxySocketError::IoError(error) => error,
-        _ => io::Error::other("SS UDP数据报封装失败"),
+        other => io::Error::other(format!("SS UDP数据报封装失败：{other}")),
     }
 }
 

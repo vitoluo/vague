@@ -66,7 +66,7 @@ async fn run_direct_close_iteration(
     let (client_stream, mut client_peer) = MemoryTcpFlow::new(source, server_addr, 1024);
     let ops = Arc::new(StubTcpOps::new(tracked_direct_decision(source, server_addr, true), Arc::clone(tracker), None));
     let ops_bg = Arc::clone(&ops);
-    let forward_task = tokio::spawn(async move { forward_tcp_with(Box::new(client_stream), session, ops_bg.as_ref()).await });
+    let forward_task = tokio::spawn(async move { forward_tcp_with(Box::new(client_stream), 1, session, ops_bg.as_ref()).await });
 
     client_peer.write_all(b"ping").await.unwrap();
     timeout(Duration::from_secs(2), accepted_rx).await.unwrap().unwrap();
@@ -116,7 +116,7 @@ async fn tcp_half_close_idle_timeout_recovers_pending_shutdown_flow() {
     let ops = StubTcpOps::new(tracked_direct_decision(source, server_addr, false), Arc::clone(&tracker), None);
     let (_stop, session) = test_tcp_session();
     let client = PendingClientStream { source, destination: server_addr, sent_req: false, eof_sent: false, outgoing: Arc::new(Mutex::new(Vec::new())) };
-    let forward_task = tokio::spawn(async move { forward_tcp_with(Box::new(client), session, &ops).await });
+    let forward_task = tokio::spawn(async move { forward_tcp_with(Box::new(client), 2, session, &ops).await });
 
     timeout(Duration::from_secs(5), eof_rx).await.unwrap().unwrap();
     tokio::time::pause();
@@ -139,29 +139,37 @@ async fn tun_tcp_direct_low_speed_triggers_probe_event() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dst = listener.local_addr().unwrap();
     let (done_tx, done_rx) = oneshot::channel::<()>();
+    let (tick_tx, mut tick_rx) = tokio::sync::mpsc::channel::<()>(8);
     let server = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
         let mut buf = [0_u8; 4];
         sock.read_exact(&mut buf).await.unwrap();
-        sock.write_all(b"slow").await.unwrap();
+        sock.write_all(b"s").await.unwrap();
+        while tick_rx.recv().await.is_some() {
+            let _ = sock.write_all(b"s").await;
+        }
         let _ = done_rx.await;
     });
     let (client_stream, mut client_peer) = MemoryTcpFlow::new("198.18.0.1:54101".parse().unwrap(), dst, 1024);
     let (_stop, session) = test_tcp_session();
     let p_clone = pipeline.clone();
     let task = tokio::spawn(async move {
-        let ops = ProductionTcpFlowOperations { pipeline: &p_clone, resolver: p_clone.dns(), session_id: session.id() };
-        forward_tcp_with(Box::new(client_stream), session, &ops).await
+        let ops = ProductionTcpFlowOperations { pipeline: &p_clone, resolver: p_clone.dns(), flow_id: 3 };
+        forward_tcp_with(Box::new(client_stream), 3, session, &ops).await
     });
     client_peer.write_all(b"ping").await.unwrap();
-    let mut reply = [0_u8; 4];
-    client_peer.read_exact(&mut reply).await.unwrap();
-    for _ in 0..4 {
+    let mut byte = [0_u8; 1];
+    client_peer.read_exact(&mut byte).await.unwrap();
+    pipeline.probe().sample_once(tokio::time::Instant::now());
+    for _ in 0..3 {
+        let _ = tick_tx.send(()).await;
+        client_peer.read_exact(&mut byte).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let _ = pipeline.tracker().sample_once();
+        pipeline.probe().sample_once(tokio::time::Instant::now());
     }
+    drop(tick_tx);
     let event = rx.try_recv().unwrap();
-    assert_eq!(event.inbound, InboundType::Tun);
+    assert_eq!(event.inbound, crate::routing::InboundKind::Tun);
     assert!(matches!(event.trigger, ProbeTrigger::LowSpeed { .. }));
     let _ = done_tx.send(());
     client_peer.shutdown().await.unwrap();

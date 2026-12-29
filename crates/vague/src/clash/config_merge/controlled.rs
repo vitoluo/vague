@@ -4,27 +4,29 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rand::RngExt;
 use serde_json::{Map, Value};
-use vague_core::routing::parser::{ParsedRuleConfig, RuleAction, parse_rule_yaml};
 
 use super::super::core::CoreError;
 use super::types::{ControlledListener, ControlledUser, ControllerEndpoint, SensitiveString};
 
-fn is_builtin_action_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("DIRECT")
-        || name.eq_ignore_ascii_case("REJECT")
-        || name.eq_ignore_ascii_case("REJECT-DROP")
+pub(in crate::clash) const RESERVED_POLICY_NAMES: [&str; 6] = [
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "COMPATIBLE",
+    "PASS",
+    "GLOBAL",
+];
+
+pub(in crate::clash) fn is_reserved_policy_name(name: &str) -> bool {
+    RESERVED_POLICY_NAMES
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
-fn generate_user_psk(controller_secret: &str) -> Result<SensitiveString, CoreError> {
+fn generate_user_psk() -> Result<SensitiveString, CoreError> {
     let mut bytes = [0_u8; 16];
-    for _ in 0..16 {
-        rand::rng().fill(&mut bytes);
-        let encoded = BASE64_STANDARD.encode(bytes);
-        if encoded != controller_secret {
-            return SensitiveString::new(encoded);
-        }
-    }
-    Err(CoreError::Serialize)
+    rand::rng().fill(&mut bytes);
+    SensitiveString::new(BASE64_STANDARD.encode(bytes))
 }
 
 fn collect_named_section<'a>(merged: &'a Value, section: &str) -> Vec<&'a str> {
@@ -35,22 +37,19 @@ fn collect_named_section<'a>(merged: &'a Value, section: &str) -> Vec<&'a str> {
         .iter()
         .filter_map(|item| item.get("name").and_then(Value::as_str))
         .map(str::trim)
-        .filter(|name| !name.is_empty() && !is_builtin_action_name(name))
+        .filter(|name| !name.is_empty() && !is_reserved_policy_name(name))
         .collect()
 }
 
 fn append_rule_proxy_targets(
-    parsed_rules: &ParsedRuleConfig,
+    rule_targets: &[String],
     defined_proxies: &HashSet<String>,
     targets: &mut Vec<String>,
     seen_targets: &mut HashSet<String>,
 ) {
-    for rule in &parsed_rules.rules {
-        let RuleAction::Proxy(raw_target) = &rule.action else {
-            continue;
-        };
+    for raw_target in rule_targets {
         let target = raw_target.trim();
-        if target.is_empty() || is_builtin_action_name(target) || seen_targets.contains(target) {
+        if target.is_empty() || is_reserved_policy_name(target) || seen_targets.contains(target) {
             continue;
         }
         if defined_proxies.contains(target) {
@@ -64,13 +63,7 @@ fn append_rule_proxy_targets(
     }
 }
 
-pub(super) fn collect_proxy_targets(
-    merged: &Value,
-    rule_yaml: &str,
-) -> Result<Vec<String>, CoreError> {
-    let parsed_rules = parse_rule_yaml(rule_yaml)
-        .map_err(|_| CoreError::Parse("解析已过滤规则配置失败".into()))?;
-
+pub(super) fn collect_proxy_targets(merged: &Value, rule_targets: &[String]) -> Vec<String> {
     let mut targets = vec!["GLOBAL".to_string()];
     let mut seen_targets: HashSet<String> = targets.iter().cloned().collect();
 
@@ -85,8 +78,8 @@ pub(super) fn collect_proxy_targets(
         .map(str::to_string)
         .collect();
 
-    append_rule_proxy_targets(&parsed_rules, &defined_proxies, &mut targets, &mut seen_targets);
-    Ok(targets)
+    append_rule_proxy_targets(rule_targets, &defined_proxies, &mut targets, &mut seen_targets);
+    targets
 }
 
 fn parse_u_username_index(username: &str) -> Option<usize> {
@@ -96,15 +89,12 @@ fn parse_u_username_index(username: &str) -> Option<usize> {
         .and_then(|rest| rest.parse::<usize>().ok())
 }
 
-fn allocate_next_username(
-    used_usernames: &mut HashSet<String>,
-    next_index: &mut usize,
-) -> Result<String, CoreError> {
+fn allocate_next_username(used_usernames: &mut HashSet<String>, next_index: &mut usize) -> String {
     loop {
         let candidate = format!("u{}", *next_index);
-        *next_index = next_index.checked_add(1).ok_or(CoreError::Serialize)?;
+        *next_index += 1;
         if used_usernames.insert(candidate.clone()) {
-            return Ok(candidate);
+            return candidate;
         }
     }
 }
@@ -144,14 +134,14 @@ pub(super) fn build_controlled_listener(
     for target in targets {
         let (username, password) = if let Some((username, password)) = existing.remove(target) {
             let password = if password.expose() == controller_secret {
-                generate_user_psk(controller_secret)?
+                generate_user_psk()?
             } else {
                 password
             };
             (username, password)
         } else {
-            let username = allocate_next_username(&mut used_usernames, &mut next_index)?;
-            let password = generate_user_psk(controller_secret)?;
+            let username = allocate_next_username(&mut used_usernames, &mut next_index);
+            let password = generate_user_psk()?;
             (username, password)
         };
         users.push(ControlledUser::new(target.clone(), username, password)?);
@@ -198,10 +188,10 @@ pub(super) fn managed_rules_value(listener: &ControlledListener) -> Value {
     Value::Array(rules)
 }
 
-pub(super) fn managed_dns_value() -> Value {
+pub(super) fn managed_dns_value(dns: &vague_rule::proxy_config::DnsConfig) -> Value {
     serde_json::json!({
         "enable": true,
-        "nameserver": ["119.29.29.29"],
-        "proxy-server-nameserver": ["tls://dot.pub"],
+        "nameserver": dns.default_dns,
+        "proxy-server-nameserver": dns.clash_ech_dns,
     })
 }
